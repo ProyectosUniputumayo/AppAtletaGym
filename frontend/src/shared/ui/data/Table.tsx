@@ -54,6 +54,9 @@ export function Table<T>({
   className,
 }: TableProps<T>) {
   const { t } = useTranslation('gym');
+  // Nunca asumimos que la API devuelve un arreglo: un cuerpo inesperado
+  // (HTML de un fallback, un objeto de error…) no debe tumbar la página.
+  const safeRows = Array.isArray(rows) ? rows : [];
   const frame = cn(
     'overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900',
     className,
@@ -86,7 +89,7 @@ export function Table<T>({
     );
   }
 
-  if (rows.length === 0) {
+  if (safeRows.length === 0) {
     return (
       <div className={frame}>
         <EmptyState
@@ -118,7 +121,7 @@ export function Table<T>({
           </tr>
         </thead>
         <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-          {rows.map((row) => (
+          {safeRows.map((row) => (
             <tr
               key={rowKey(row)}
               className="transition-colors hover:bg-gray-50 dark:hover:bg-gray-800/40"

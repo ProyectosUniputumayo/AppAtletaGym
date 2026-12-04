@@ -29,6 +29,14 @@ export class UserMembershipEntity {
   @Column({ type: 'datetime', name: 'end_date' })
   endDate: Date;
 
+  /**
+   * Día calendario (America/Bogota, 'YYYY-MM-DD') en el que se consumió el día
+   * mediante un acceso. Evita descontar dos veces el mismo día y permite que el
+   * contador baje en el momento del escaneo.
+   */
+  @Column({ type: 'varchar', length: 10, name: 'last_access_day', nullable: true })
+  lastAccessDay?: string | null;
+
   @Column({ type: 'int', name: 'sessions_remaining', nullable: true })
   sessionsRemaining?: number;
 

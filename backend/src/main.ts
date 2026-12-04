@@ -34,4 +34,4 @@ async function bootstrap() {
   console.log(`Application is running on: http://localhost:${port}`);
   console.log(`Swagger documentation available at: http://localhost:${port}/api`);
 }
-bootstrap();
+void bootstrap();

@@ -1,13 +1,17 @@
 <!doctype html>
-<html lang="en">
+<html lang="es" translate="no">
   <head>
     <meta charset="UTF-8" />
+    <!-- Evita que el traductor del navegador (Google Translate) modifique el
+         DOM: al envolver textos en <font>, React falla con insertBefore y la
+         app termina mostrando la pantalla de "Reintentar". -->
+    <meta name="google" content="notranslate" />
     <link rel="icon" type="image/png" href="/logo.png" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Atleta x Gym</title>
   </head>
-  <body>
+  <body class="notranslate">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

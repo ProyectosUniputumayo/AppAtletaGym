@@ -1,9 +1,21 @@
-import { Controller, Post, Body, Req, Get, Param } from '@nestjs/common';
+import {
+  Controller,
+  Post,
+  Body,
+  Req,
+  Get,
+  Param,
+  UseGuards,
+  Query,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { JwtService } from '@nestjs/jwt';
 import { UserMembershipsService } from './user-memberships.service.js';
 import { CreateUserMembershipDto } from './dtos/create-user-membership.dto.js';
-import { JwtService } from '@nestjs/jwt';
-import { UnauthorizedException } from '@nestjs/common';
+import { Roles } from '../auth/decorators/roles.decorator.js';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
+import { RolesGuard } from '../auth/guards/roles.guard.js';
 
 @ApiTags('User Memberships & Payments (Membresías y Pagos)')
 @Controller('user-memberships')
@@ -15,14 +27,14 @@ export class UserMembershipsController {
 
   @Post('checkout')
   @ApiBearerAuth()
-  @ApiOperation({ 
-    summary: 'Checkout unificado (Soporta Clientes Presenciales en recepción, Web Logueados y Pre-registro de Invitados)' 
+  @ApiOperation({
+    summary:
+      'Checkout unificado (Soporta Clientes Presenciales en recepción, Web Logueados y Pre-registro de Invitados)',
   })
   async createCheckout(@Body() dto: CreateUserMembershipDto, @Req() req: any) {
     let authUserId: string | undefined = undefined;
     let isStaff = false;
 
-    // Intentamos extraer el usuario del token si viene en los Headers (Flujo 2)
     const authHeader = req.headers['authorization'];
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.split(' ')[1];
@@ -31,13 +43,13 @@ export class UserMembershipsController {
         authUserId = payload.sub || payload.id || payload.user_id;
         const roles: string[] = Array.isArray(payload.roles) ? payload.roles : [];
         isStaff = roles.some((r) => ['Admin', 'SuperAdmin'].includes(r));
-      } catch (error) {
-        // Si el token es inválido o expiró, lo ignoramos para permitir que pase por cédula (Flujo 1 o 3)
+      } catch {
+        // Si el token es inválido o expiró, se ignora para permitir flujo por cédula
       }
     }
 
     return await this.userMembershipsService.createCheckoutOrManual(
-      dto, 
+      dto,
       authUserId ? String(authUserId) : undefined,
       isStaff,
     );
@@ -45,7 +57,9 @@ export class UserMembershipsController {
 
   @Post('confirm/:transactionId')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Confirma un pago consultando la transacción en Wompi (respaldo del webhook)' })
+  @ApiOperation({
+    summary: 'Confirma un pago consultando la transacción en Wompi (respaldo del webhook)',
+  })
   async confirm(@Param('transactionId') transactionId: string, @Req() req: any) {
     const authUserId = this.extractAuthUserId(req);
     if (!authUserId) throw new UnauthorizedException('Debe iniciar sesión');
@@ -77,6 +91,18 @@ export class UserMembershipsController {
     const authUserId = this.extractAuthUserId(req);
     if (!authUserId) throw new UnauthorizedException('Debe iniciar sesión');
     return await this.userMembershipsService.getMyMembershipHistory(authUserId);
+  }
+
+  @Get('admin')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('Admin', 'SuperAdmin')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Listar membresías con estado efectivo y filtros para recepción/admin' })
+  async getAdminMemberships(
+    @Query('filter') filter?: 'all' | 'active' | 'expiring' | 'expired' | 'exhausted' | 'pending',
+    @Query('search') search?: string,
+  ) {
+    return await this.userMembershipsService.findAllForAdmin(filter, search);
   }
 
   private extractAuthUserId(req: any): string | undefined {

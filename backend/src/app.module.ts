@@ -11,6 +11,7 @@ import { MembershipPlansModule } from './membership-plans/membership-plans.modul
 import { UserMembershipsModule } from './user-memberships/user-memberships.module.js';
 import { DatabaseSeeder } from './database/database.seeder.js';
 import { I18nModule } from './i18n/i18n.module.js';
+import { AccessModule } from './access/app.module.js';
 
 @Module({
   imports: [
@@ -48,6 +49,7 @@ import { I18nModule } from './i18n/i18n.module.js';
     MembershipPlansModule,
     UserMembershipsModule,
     I18nModule,
+    AccessModule,
   ],
   controllers: [],
   providers: [DatabaseSeeder],

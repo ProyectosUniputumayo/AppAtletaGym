@@ -8,6 +8,7 @@ import { PersonEntity } from '../../people/entities/person.entity.js';
 import { UserRoleEntity } from '../../roles/entities/user-role.entity.js';
 import { RegisterDto } from '../dtos/register.dto.js';
 import { EmailService } from '../../mails/mail.service.js';
+import { generateUniqueFiveDigitCode } from '../../people/helpers/access-code.helper.js';
 
 @Injectable()
 export class AuthRegisterService {
@@ -38,11 +39,13 @@ export class AuthRegisterService {
     });
     const savedUser = await this.userRepository.save(newUser);
 
-    // 2. Crear persona asociada (incluyendo el documentNumber / cédula)
-    // 2. Crear persona asociada
+    // 2. Crear persona asociada (incluyendo el documentNumber / cédula y código de acceso de 5 dígitos)
+    const accessCode = await generateUniqueFiveDigitCode(this.personRepository);
+
     const newPerson = this.personRepository.create({
       user_id: savedUser.id,
-      documentNumber: dto.documentNumber ?? undefined, // Si viene vacío, pasa undefined
+      documentNumber: dto.documentNumber ?? undefined,
+      accessCode,
       firstName: dto.firstName,
       firstLastName: dto.firstLastName,
       cellphone: dto.cellphone ?? undefined,
@@ -50,7 +53,6 @@ export class AuthRegisterService {
       gender: dto.gender ?? undefined,
     });
     await this.personRepository.save(newPerson);
-
 
     // 3. Registrar en la tabla intermedia user_roles
     const newUserRole = this.userRoleRepository.create({
@@ -75,6 +77,10 @@ export class AuthRegisterService {
       console.error('No se pudo enviar el correo de bienvenida:', error);
     }
 
-    return { message: 'Usuario registrado exitosamente', userId: savedUser.id };
+    return {
+      message: 'Usuario registrado exitosamente',
+      userId: savedUser.id,
+      accessCode: newPerson.accessCode,
+    };
   }
 }

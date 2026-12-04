@@ -12,7 +12,7 @@ export class PersonEntity {
   user_id?: number;
 
   @Column({ type: 'varchar', length: 30, unique: true, nullable: true, name: 'document_number' })
-  documentNumber?: string; // Cédula o documento (esencial para la recepción)
+  documentNumber?: string;
 
   @Column({ type: 'varchar', length: 100, name: 'first_name' })
   firstName: string;
@@ -41,6 +41,9 @@ export class PersonEntity {
 
   @OneToMany(() => UserMembershipEntity, (membership) => membership.person)
   memberships: UserMembershipEntity[];
+
+  @Column({ name: 'access_code', type: 'varchar', length: 5, unique: true, nullable: true })
+  accessCode: string | null;
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
