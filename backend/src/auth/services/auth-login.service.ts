@@ -24,17 +24,23 @@ export class AuthLoginService {
       throw new UnauthorizedException('Credenciales inválidas');
     }
 
+    if (user.is_active === false) {
+      throw new UnauthorizedException('La cuenta se encuentra inactiva');
+    }
+
     const isPasswordValid = await bcrypt.compare(dto.password, user.password_hash);
     if (!isPasswordValid) {
       throw new UnauthorizedException('Credenciales inválidas');
     }
 
-    const roles = user.userRoles?.map((ur) => ur.role?.rol_name) || ['Atleta'];
+    const mappedRoles =
+      user.userRoles?.map((ur) => ur.role?.rol_name).filter((r): r is string => Boolean(r)) ?? [];
+    const roles = mappedRoles.length > 0 ? mappedRoles : ['User'];
 
     const payload = {
       sub: user.id,
       email: user.email,
-      roles: roles,
+      roles,
     };
 
     const token = this.jwtService.sign(payload);
@@ -44,7 +50,7 @@ export class AuthLoginService {
       user: {
         id: user.id,
         email: user.email,
-        roles: roles,
+        roles,
       },
     };
   }

@@ -13,7 +13,7 @@ export class RegisterDto {
   @IsNotEmpty()
   password: string;
 
-  // NUEVO: Cédula o documento de identidad para enlazarlo con la tabla people
+ 
   @ApiPropertyOptional({ example: '1234567890' })
   @IsOptional()
   @IsString()

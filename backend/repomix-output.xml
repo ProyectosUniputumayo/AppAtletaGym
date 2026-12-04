@@ -41,6 +41,14 @@ The content is organized as follows:
 
 <directory_structure>
 src/
+  access/
+    dtos/
+      verify-document.dto.ts
+    entities/
+      access-log.entity.ts
+    access.controller.ts
+    access.service.ts
+    app.module.ts
   auth/
     decorators/
       roles.decorator.ts
@@ -63,6 +71,19 @@ src/
     auth.service.ts
   config/
     constants.ts
+    roles.constants.ts
+  database/
+    database.seeder.ts
+  i18n/
+    entities/
+      language.entity.ts
+      translation.entity.ts
+    seed/
+      translations.seed.ts
+    i18n.controller.ts
+    i18n.module.ts
+    i18n.seeder.ts
+    i18n.service.ts
   mails/
     templates/
       reset-password.hbs
@@ -79,11 +100,18 @@ src/
     membership-plans.module.ts
     membership-plans.seeder.ts
     membership-plans.service.ts
+  payments-audit/
+    schemas/
+      payment-transaction.schema.ts
+    payments-audit.module.ts
+    payments-audit.service.ts
   people/
     dtos/
       update-people.dto.ts
     entities/
       person.entity.ts
+    helpers/
+      access-code.helper.ts
     people.controller.ts
     people.module.ts
     people.service.ts
@@ -99,6 +127,8 @@ src/
       create-user-membership.dto.ts
     entities/
       user-membership.entity.ts
+    membership-status.helper.ts
+    payments-webhook.controller.ts
     user-memberships.controller.ts
     user-memberships.module.ts
     user-memberships.service.ts
@@ -118,6 +148,7 @@ src/
   main.ts
 test/
   app.e2e-spec.ts
+.env.example
 .gitignore
 .oxlintrc.json
 .prettierrc
@@ -132,6 +163,334 @@ vitest.config.ts
 
 <files>
 This section contains the contents of the repository's files.
+
+<file path="src/access/dtos/verify-document.dto.ts">
+import { IsString, IsNotEmpty, IsOptional, IsIn } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+export class VerifyDocumentDto {
+  @ApiProperty({ example: '1002345678', description: 'Número de cédula o tarjeta detectado' })
+  @IsString()
+  @IsNotEmpty({ message: 'El número de documento es obligatorio' })
+  documentNumber: string;
+
+  @ApiPropertyOptional({ enum: ['camera', 'manual'], default: 'camera' })
+  @IsOptional()
+  @IsIn(['camera', 'manual'])
+  method?: 'camera' | 'manual';
+}
+</file>
+
+<file path="src/access/entities/access-log.entity.ts">
+import {
+  Entity,
+  PrimaryGeneratedColumn,
+  Column,
+  CreateDateColumn,
+  ManyToOne,
+  JoinColumn,
+} from 'typeorm';
+import { PersonEntity } from '../../people/entities/person.entity.js';
+import { UserMembershipEntity } from '../../user-memberships/entities/user-membership.entity.js';
+
+export type AccessDecision = 'ALLOWED' | 'WARNING_EXPIRING' | 'DENIED';
+export type AccessMethod = 'camera' | 'manual';
+
+@Entity('access_logs')
+export class AccessLogEntity {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column({ type: 'varchar', length: 30, name: 'document_number' })
+  documentNumber: string;
+
+  @Column({ type: 'int', nullable: true, name: 'person_id' })
+  personId?: number;
+
+  @ManyToOne(() => PersonEntity, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'person_id' })
+  person?: PersonEntity;
+
+  @Column({ type: 'varchar', length: 36, nullable: true, name: 'membership_id' })
+  membershipId?: string;
+
+  @ManyToOne(() => UserMembershipEntity, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'membership_id' })
+  membership?: UserMembershipEntity;
+
+  @Column({ type: 'boolean', name: 'access_granted' })
+  accessGranted: boolean;
+
+  @Column({ type: 'varchar', length: 24 })
+  decision: AccessDecision;
+
+  @Column({ type: 'varchar', length: 255 })
+  reason: string;
+
+  @Column({ type: 'varchar', length: 16, default: 'camera' })
+  method: AccessMethod;
+
+  @CreateDateColumn({ name: 'created_at' })
+  createdAt: Date;
+}
+</file>
+
+<file path="src/access/access.controller.ts">
+import { Controller, Post, Get, Body, Query, UseGuards } from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { AccessService } from './access.service.js';
+import { VerifyDocumentDto } from './dtos/verify-document.dto.js';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
+import { RolesGuard } from '../auth/guards/roles.guard.js';
+import { Roles } from '../auth/decorators/roles.decorator.js';
+
+@ApiTags('access (Control de Acceso en Recepción)')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles('Admin', 'SuperAdmin')
+@Controller('access')
+export class AccessController {
+  constructor(private readonly accessService: AccessService) {}
+
+  @Post('verify-document')
+  @ApiOperation({ summary: 'Verifica cédula/tarjeta detectada, valida vigencia y descuenta sesión si aplica' })
+  async verifyDocument(@Body() dto: VerifyDocumentDto) {
+    return await this.accessService.verifyDocument(dto.documentNumber, dto.method ?? 'camera');
+  }
+
+  @Get('logs')
+  @ApiOperation({ summary: 'Últimos registros de verificación y acceso en recepción' })
+  async getLogs(@Query('limit') limit?: string) {
+    const parsed = limit ? Math.min(Math.max(Number(limit) || 25, 1), 100) : 25;
+    return await this.accessService.getRecentLogs(parsed);
+  }
+}
+</file>
+
+<file path="src/access/access.service.ts">
+import { Injectable, BadRequestException } from '@nestjs/common';
+import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
+import { PersonEntity } from '../people/entities/person.entity.js';
+import { UserMembershipEntity, PaymentStatus } from '../user-memberships/entities/user-membership.entity.js';
+import { PlanType } from '../membership-plans/entities/membership-plan.entity.js';
+import { AccessDecision, AccessLogEntity, AccessMethod } from './entities/access-log.entity.js';
+import { evaluateMembership } from '../user-memberships/membership-status.helper.js';
+
+const SESSION_COOLDOWN_MS = 60_000;
+
+@Injectable()
+export class AccessService {
+  constructor(
+    @InjectDataSource()
+    private readonly dataSource: DataSource,
+    @InjectRepository(PersonEntity)
+    private readonly personRepository: Repository<PersonEntity>,
+    @InjectRepository(UserMembershipEntity)
+    private readonly membershipRepository: Repository<UserMembershipEntity>,
+    @InjectRepository(AccessLogEntity)
+    private readonly accessLogRepository: Repository<AccessLogEntity>,
+  ) {}
+
+  async verifyDocument(rawDocument: string, method: AccessMethod = 'camera') {
+    const documentNumber = rawDocument.replace(/\D/g, '').trim();
+    if (!documentNumber) {
+      throw new BadRequestException('No se detectaron dígitos válidos en el documento');
+    }
+
+    const person = await this.personRepository.findOne({
+      where: { documentNumber },
+      relations: { user: true },
+    });
+
+    if (!person) {
+      const log = await this.saveLog({
+        documentNumber,
+        accessGranted: false,
+        decision: 'DENIED',
+        reason: 'Documento no registrado en el sistema.',
+        method,
+      });
+      return {
+        accessGranted: false,
+        decision: 'DENIED' as AccessDecision,
+        reason: log.reason,
+        documentNumber,
+        person: null,
+        membership: null,
+      };
+    }
+
+    // Buscar membresía pagada más reciente
+    const latestPaid = await this.membershipRepository.findOne({
+      where: {
+        person: { id: person.id },
+        paymentStatus: PaymentStatus.PAID,
+      },
+      relations: { membershipPlan: true },
+      order: { endDate: 'DESC', createdAt: 'DESC' },
+    });
+
+    if (!latestPaid) {
+      const log = await this.saveLog({
+        documentNumber,
+        personId: person.id,
+        accessGranted: false,
+        decision: 'DENIED',
+        reason: 'El atleta no tiene una membresía pagada registrada.',
+        method,
+      });
+      return {
+        accessGranted: false,
+        decision: 'DENIED' as AccessDecision,
+        reason: log.reason,
+        documentNumber,
+        person: {
+          id: person.id,
+          fullName: `${person.firstName} ${person.firstLastName}`,
+          documentNumber: person.documentNumber,
+          isStudentDiscount: person.isStudentDiscount,
+        },
+        membership: null,
+      };
+    }
+
+    const evaluation = evaluateMembership(latestPaid);
+
+    if (!evaluation.isUsableForAccess) {
+      const log = await this.saveLog({
+        documentNumber,
+        personId: person.id,
+        membershipId: latestPaid.id,
+        accessGranted: false,
+        decision: 'DENIED',
+        reason: evaluation.reason,
+        method,
+      });
+      return {
+        accessGranted: false,
+        decision: 'DENIED' as AccessDecision,
+        reason: log.reason,
+        documentNumber,
+        person: {
+          id: person.id,
+          fullName: `${person.firstName} ${person.firstLastName}`,
+          documentNumber: person.documentNumber,
+          isStudentDiscount: person.isStudentDiscount,
+        },
+        membership: {
+          id: latestPaid.id,
+          planName: latestPaid.membershipPlan?.name,
+          endDate: latestPaid.endDate,
+          daysRemaining: evaluation.daysRemaining,
+          sessionsRemaining: evaluation.sessionsRemaining,
+          effectiveStatus: evaluation.effectiveStatus,
+        },
+      };
+    }
+
+    // Descuento transaccional si es plan por sesiones (con cooldown de 60s)
+    let updatedSessions = evaluation.sessionsRemaining;
+    let sessionDeducted = false;
+
+    if (latestPaid.membershipPlan?.planType === PlanType.SESSION) {
+      const lastAllowedLog = await this.accessLogRepository.findOne({
+        where: { personId: person.id, accessGranted: true },
+        order: { createdAt: 'DESC' },
+      });
+
+      const withinCooldown =
+        lastAllowedLog &&
+        Date.now() - new Date(lastAllowedLog.createdAt).getTime() < SESSION_COOLDOWN_MS;
+
+      if (!withinCooldown) {
+        await this.dataSource.transaction(async (manager) => {
+          const fresh = await manager.findOne(UserMembershipEntity, {
+            where: { id: latestPaid.id },
+            relations: { membershipPlan: true },
+          });
+          if (fresh && (fresh.sessionsRemaining ?? 0) > 0) {
+            fresh.sessionsRemaining = (fresh.sessionsRemaining ?? 0) - 1;
+            updatedSessions = fresh.sessionsRemaining;
+            sessionDeducted = true;
+            await manager.save(fresh);
+          }
+        });
+      }
+    }
+
+    const decision: AccessDecision =
+      evaluation.effectiveStatus === 'EXPIRING_SOON' ? 'WARNING_EXPIRING' : 'ALLOWED';
+
+    const reason = sessionDeducted
+      ? `${evaluation.reason} (1 sesión descontada; quedan ${updatedSessions}).`
+      : evaluation.reason;
+
+    await this.saveLog({
+      documentNumber,
+      personId: person.id,
+      membershipId: latestPaid.id,
+      accessGranted: true,
+      decision,
+      reason,
+      method,
+    });
+
+    return {
+      accessGranted: true,
+      decision,
+      reason,
+      sessionDeducted,
+      documentNumber,
+      person: {
+        id: person.id,
+        fullName: `${person.firstName} ${person.firstLastName}`,
+        documentNumber: person.documentNumber,
+        isStudentDiscount: person.isStudentDiscount,
+      },
+      membership: {
+        id: latestPaid.id,
+        planName: latestPaid.membershipPlan?.name,
+        endDate: latestPaid.endDate,
+        daysRemaining: evaluation.daysRemaining,
+        sessionsRemaining: updatedSessions,
+        effectiveStatus: evaluation.effectiveStatus,
+      },
+    };
+  }
+
+  async getRecentLogs(limit = 25) {
+    return await this.accessLogRepository.find({
+      relations: { person: true, membership: { membershipPlan: true } },
+      order: { createdAt: 'DESC' },
+      take: limit,
+    });
+  }
+
+  private async saveLog(data: Partial<AccessLogEntity>) {
+    const entity = this.accessLogRepository.create(data);
+    return await this.accessLogRepository.save(entity);
+  }
+}
+</file>
+
+<file path="src/access/app.module.ts">
+import { Module } from '@nestjs/common';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { AccessController } from './access.controller.js';
+import { AccessService } from './access.service.js';
+import { AccessLogEntity } from './entities/access-log.entity.js';
+import { PersonEntity } from '../people/entities/person.entity.js';
+import { UserMembershipEntity } from '../user-memberships/entities/user-membership.entity.js';
+
+@Module({
+  imports: [TypeOrmModule.forFeature([AccessLogEntity, PersonEntity, UserMembershipEntity])],
+  controllers: [AccessController],
+  providers: [AccessService],
+  exports: [AccessService],
+})
+export class AccessModule {}
+</file>
 
 <file path="src/auth/decorators/roles.decorator.ts">
 import { SetMetadata } from '@nestjs/common';
@@ -184,7 +543,7 @@ export class RegisterDto {
   @IsNotEmpty()
   password: string;
 
-  // NUEVO: Cédula o documento de identidad para enlazarlo con la tabla people
+ 
   @ApiPropertyOptional({ example: '1234567890' })
   @IsOptional()
   @IsString()
@@ -315,17 +674,23 @@ export class AuthLoginService {
       throw new UnauthorizedException('Credenciales inválidas');
     }
 
+    if (user.is_active === false) {
+      throw new UnauthorizedException('La cuenta se encuentra inactiva');
+    }
+
     const isPasswordValid = await bcrypt.compare(dto.password, user.password_hash);
     if (!isPasswordValid) {
       throw new UnauthorizedException('Credenciales inválidas');
     }
 
-    const roles = user.userRoles?.map((ur) => ur.role?.rol_name) || ['Atleta'];
+    const mappedRoles =
+      user.userRoles?.map((ur) => ur.role?.rol_name).filter((r): r is string => Boolean(r)) ?? [];
+    const roles = mappedRoles.length > 0 ? mappedRoles : ['User'];
 
     const payload = {
       sub: user.id,
       email: user.email,
-      roles: roles,
+      roles,
     };
 
     const token = this.jwtService.sign(payload);
@@ -335,7 +700,7 @@ export class AuthLoginService {
       user: {
         id: user.id,
         email: user.email,
-        roles: roles,
+        roles,
       },
     };
   }
@@ -343,14 +708,18 @@ export class AuthLoginService {
 </file>
 
 <file path="src/auth/services/auth-password.service.ts">
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  HttpException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import { UserEntity } from '../../users/entities/user.entity.js';
-
 import { ForgotPasswordDto } from '../dtos/forgot-password.dto.js';
 import { ResetPasswordDto } from '../dtos/reset-password.dto.js';
 import { JWT_SECRET } from '../../config/constants.js';
@@ -378,14 +747,12 @@ export class AuthPasswordService {
       throw new NotFoundException('No existe un usuario registrado con este correo electrónico');
     }
 
-    // Generar un código de 4 dígitos aleatorio (ej: 4829)
     const resetCode = Math.floor(1000 + Math.random() * 9000).toString();
 
     const secret = this.configService.get<string>(JWT_SECRET) + user.password_hash;
     const payload = { sub: user.id, email: user.email, code: resetCode };
     const resetToken = this.jwtService.sign(payload, { secret, expiresIn: '30m' });
 
-    // Buscar el nombre de la persona asociada
     const person = await this.personRepository.findOne({
       where: { user_id: user.id },
     });
@@ -396,7 +763,7 @@ export class AuthPasswordService {
       template: 'reset-password',
       context: {
         name: person?.firstName || 'Atleta',
-        resetCode: resetCode,
+        resetCode,
       },
     });
 
@@ -407,33 +774,34 @@ export class AuthPasswordService {
   }
 
   async resetPassword(dto: ResetPasswordDto) {
+    const decoded: any = this.jwtService.decode(dto.token);
+    if (!decoded || !decoded.sub) {
+      throw new BadRequestException('Token de recuperación inválido');
+    }
+
+    const user = await this.userRepository.findOne({ where: { id: decoded.sub } });
+    if (!user) {
+      throw new NotFoundException('Usuario no encontrado');
+    }
+
+    let verifiedPayload: any;
     try {
-      // 1. Decodificar el token sin verificar para obtener el ID del usuario (sub)
-      const decoded: any = this.jwtService.decode(dto.token);
-      if (!decoded || !decoded.sub) {
-        throw new BadRequestException('Token de recuperación inválido');
-      }
-
-      const user = await this.userRepository.findOne({ where: { id: decoded.sub } });
-      if (!user) {
-        throw new NotFoundException('Usuario no encontrado');
-      }
-
-      // 2. Verificar el token usando el secret dinámico basado en su contraseña actual
       const secret = this.configService.get<string>(JWT_SECRET) + user.password_hash;
-      this.jwtService.verify(dto.token, { secret });
-
-      // 3. Encriptar la nueva contraseña con bcrypt
-      const hashedPassword = await bcrypt.hash(dto.newPassword, 10);
-
-      // 4. Actualizar la contraseña en la base de datos
-      user.password_hash = hashedPassword;
-      await this.userRepository.save(user);
-
-      return { message: 'Contraseña actualizada exitosamente' };
+      verifiedPayload = this.jwtService.verify(dto.token, { secret });
     } catch (error) {
+      if (error instanceof HttpException) throw error;
       throw new BadRequestException('El token de recuperación es inválido o ha expirado');
     }
+
+    if (!verifiedPayload?.code || verifiedPayload.code !== dto.code) {
+      throw new BadRequestException('El código de verificación es incorrecto');
+    }
+
+    const hashedPassword = await bcrypt.hash(dto.newPassword, 10);
+    user.password_hash = hashedPassword;
+    await this.userRepository.save(user);
+
+    return { message: 'Contraseña actualizada exitosamente' };
   }
 }
 </file>
@@ -696,6 +1064,1279 @@ export const MAIL_HOST = 'MAIL_HOST';
 export const MAIL_PORT = 'MAIL_PORT';
 export const MAIL_USER = 'MAIL_USER';
 export const MAIL_PASSWORD = 'MAIL_PASSWORD';
+</file>
+
+<file path="src/config/roles.constants.ts">
+export const ROLES = {
+  SUPER_ADMIN: 'SuperAdmin',
+  ADMIN: 'Admin',
+  USER: 'User',
+} as const;
+
+export type AppRole = (typeof ROLES)[keyof typeof ROLES];
+
+export const STAFF_ROLES: AppRole[] = [ROLES.SUPER_ADMIN, ROLES.ADMIN];
+</file>
+
+<file path="src/database/database.seeder.ts">
+import { Injectable, OnModuleInit, Logger } from '@nestjs/common';
+import { InjectDataSource } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
+import * as bcrypt from 'bcrypt';
+import { RoleEntity } from '../roles/entities/role.entity.js';
+import { UserEntity } from '../users/entities/user.entity.js';
+import { PersonEntity } from '../people/entities/person.entity.js';
+import { UserRoleEntity } from '../roles/entities/user-role.entity.js';
+import { MembershipPlanEntity, PlanType } from '../membership-plans/entities/membership-plan.entity.js';
+import { UserMembershipEntity, PaymentStatus } from '../user-memberships/entities/user-membership.entity.js';
+
+@Injectable()
+export class DatabaseSeeder implements OnModuleInit {
+  private readonly logger = new Logger(DatabaseSeeder.name);
+
+  constructor(@InjectDataSource() private readonly dataSource: DataSource) {}
+
+  async onModuleInit() {
+    this.logger.log('Verificando datos del establecimiento en la base de datos...');
+    await this.seedRoles();
+    await this.seedPlans();
+    await this.seedUsers();
+    await this.seedMemberships();
+    this.logger.log('Verificación/seeding completado.');
+  }
+
+  private async seedRoles() {
+    const repo = this.dataSource.getRepository(RoleEntity);
+    for (const name of ['SuperAdmin', 'Admin', 'User']) {
+      const exists = await repo.findOne({ where: { rol_name: name } });
+      if (!exists) {
+        await repo.save(repo.create({ rol_name: name }));
+      }
+    }
+  }
+
+  private async seedPlans() {
+    const repo = this.dataSource.getRepository(MembershipPlanEntity);
+    if ((await repo.count()) > 0) return;
+
+    const defaultPlans = [
+      { name: 'Básico', description: 'Plan mensual general', price: 70000, planType: PlanType.TIME, durationDays: 30 },
+      { name: 'Estudiantil', description: 'Plan exclusivo para estudiantes con carnet', price: 60000, planType: PlanType.TIME, durationDays: 30 },
+      { name: 'Uniputumayo', description: 'Plan especial para la comunidad UniPutumayo', price: 56000, planType: PlanType.TIME, durationDays: 30 },
+      { name: 'Pareja', description: 'Plan mensual para dos personas', price: 120000, planType: PlanType.TIME, durationDays: 30 },
+      { name: '6 meses', description: 'Plan semestral con descuento', price: 400000, planType: PlanType.TIME, durationDays: 180 },
+      { name: '1 Año', description: 'Plan anual completo', price: 700000, planType: PlanType.TIME, durationDays: 365 },
+      { name: 'Plan Kids', description: 'Plan mensual infantil', price: 50000, planType: PlanType.TIME, durationDays: 30 },
+      { name: '1 Sesión', description: 'Pase diario al gimnasio', price: 8000, planType: PlanType.SESSION, durationDays: 1, sessions: 1 },
+      { name: '10 Sesiones', description: 'Bono de 10 entradas', price: 40000, planType: PlanType.SESSION, durationDays: 15, sessions: 10 },
+      { name: '15 Sesiones', description: 'Bono de 15 entradas', price: 55000, planType: PlanType.SESSION, durationDays: 30, sessions: 15 },
+      { name: '30 Sesiones', description: 'Bono de 30 entradas', price: 120000, planType: PlanType.SESSION, durationDays: 60, sessions: 30 },
+    ];
+
+    for (const planData of defaultPlans) {
+      await repo.save(repo.create(planData as any));
+    }
+  }
+
+  private async seedUsers() {
+    const userRepo = this.dataSource.getRepository(UserEntity);
+    const personRepo = this.dataSource.getRepository(PersonEntity);
+    const userRoleRepo = this.dataSource.getRepository(UserRoleEntity);
+    const roleRepo = this.dataSource.getRepository(RoleEntity);
+
+    const samples = [
+      {
+        email: 'carlos.mendoza@atletagym.com',
+        password: 'Admin123*',
+        role: 'Admin',
+        person: {
+          documentNumber: '1001234567',
+          firstName: 'Carlos',
+          firstLastName: 'Mendoza',
+          cellphone: '3101234567',
+          address: 'Calle 10 #5-20, Mocoa, Putumayo',
+          gender: 'Masculino',
+          isStudentDiscount: false,
+        },
+      },
+      {
+        email: 'laura.gomez@atletagym.com',
+        password: 'User123*',
+        role: 'User',
+        person: {
+          documentNumber: '1002345678',
+          firstName: 'Laura',
+          firstLastName: 'Gómez',
+          cellphone: '3112345678',
+          address: 'Cra 5 #12-30, Pasto, Nariño',
+          gender: 'Femenino',
+          isStudentDiscount: true,
+        },
+      },
+      {
+        email: 'andres.torres@atletagym.com',
+        password: 'User123*',
+        role: 'User',
+        person: {
+          documentNumber: '1003456789',
+          firstName: 'Andrés',
+          firstLastName: 'Torres',
+          cellphone: '3123456789',
+          address: 'Av. 3 #8-15, Bogotá, Cundinamarca',
+          gender: 'Masculino',
+          isStudentDiscount: false,
+        },
+      },
+      {
+        email: 'valentina.ruiz@atletagym.com',
+        password: 'User123*',
+        role: 'User',
+        person: {
+          documentNumber: '1004567890',
+          firstName: 'Valentina',
+          firstLastName: 'Ruiz',
+          cellphone: '3134567890',
+          address: 'Calle 8 #2-10, Mocoa, Putumayo',
+          gender: 'Femenino',
+          isStudentDiscount: false,
+        },
+      },
+    ];
+
+    for (const sample of samples) {
+      const exists = await userRepo.findOne({ where: { email: sample.email } });
+      if (exists) continue;
+
+      const role = await roleRepo.findOne({ where: { rol_name: sample.role } });
+      if (!role) continue;
+
+      const hashed = await bcrypt.hash(sample.password, 10);
+      const user = await userRepo.save(
+        userRepo.create({
+          email: sample.email,
+          password_hash: hashed,
+          role_id: role.id,
+          is_active: true,
+        }),
+      );
+
+      await personRepo.save(
+        personRepo.create({
+          user_id: user.id,
+          ...sample.person,
+        }),
+      );
+
+      await userRoleRepo.save(
+        userRoleRepo.create({
+          user_id: user.id,
+          role_id: role.id,
+        }),
+      );
+    }
+  }
+
+  private async seedMemberships() {
+    const membershipRepo = this.dataSource.getRepository(UserMembershipEntity);
+    if ((await membershipRepo.count()) > 0) return;
+
+    const personRepo = this.dataSource.getRepository(PersonEntity);
+    const planRepo = this.dataSource.getRepository(MembershipPlanEntity);
+
+    const people = await personRepo.find();
+    const plans = await planRepo.find({ where: { isActive: true } });
+    if (!people.length || !plans.length) return;
+
+    for (const person of people) {
+      const plan = plans[Math.floor(Math.random() * plans.length)];
+      const start = new Date();
+      const end = new Date(start);
+      end.setDate(end.getDate() + (plan.durationDays ?? 30));
+
+      await membershipRepo.save(
+        membershipRepo.create({
+          person,
+          membershipPlan: plan,
+          startDate: start,
+          endDate: end,
+          sessionsRemaining: plan.sessions ?? null,
+          paymentStatus: Math.random() > 0.3 ? PaymentStatus.PAID : PaymentStatus.PENDING,
+          amountPaid: plan.price,
+        }),
+      );
+    }
+  }
+}
+</file>
+
+<file path="src/i18n/entities/language.entity.ts">
+import { Column, Entity, PrimaryColumn } from 'typeorm';
+
+/** Idiomas disponibles en la plataforma. Las variantes (es-CO…) heredan de `baseCode`. */
+@Entity('languages')
+export class LanguageEntity {
+  @PrimaryColumn({ type: 'varchar', length: 10 })
+  code: string;
+
+  @Column({ type: 'varchar', length: 80 })
+  label: string;
+
+  @Column({ type: 'varchar', length: 16, default: '' })
+  flag: string;
+
+  @Column({ type: 'boolean', default: true })
+  enabled: boolean;
+
+  @Column({ type: 'boolean', name: 'is_default', default: false })
+  isDefault: boolean;
+
+  /** Idioma base del que hereda traducciones (ej. 'es' para 'es-CO'). */
+  @Column({ type: 'varchar', length: 10, name: 'base_code', nullable: true })
+  baseCode: string | null;
+}
+</file>
+
+<file path="src/i18n/entities/translation.entity.ts">
+import { Column, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
+
+/** Un texto de interfaz traducido: (idioma, namespace, clave) -> valor. */
+@Entity('translations')
+@Index(['languageCode', 'namespace', 'key'], { unique: true })
+export class TranslationEntity {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column({ type: 'varchar', length: 10, name: 'language_code' })
+  languageCode: string;
+
+  @Column({ type: 'varchar', length: 50 })
+  namespace: string;
+
+  @Column({ type: 'varchar', length: 150, name: 'translation_key' })
+  key: string;
+
+  @Column({ type: 'text' })
+  value: string;
+
+  @UpdateDateColumn({ name: 'updated_at' })
+  updatedAt: Date;
+}
+</file>
+
+<file path="src/i18n/seed/translations.seed.ts">
+/**
+ * Datos iniciales de idiomas y textos de interfaz (namespace "gym").
+ * Se cargan a la base de datos al arrancar (solo lo que falta); la fuente de
+ * verdad en ejecución es la tabla `translations`, no este archivo.
+ */
+export const SEED_LANGUAGES = [
+  { code: 'es', label: 'Español', flag: '🌎', enabled: true, isDefault: true, baseCode: null },
+  { code: 'es-CO', label: 'Español (Colombia)', flag: '🇨🇴', enabled: true, isDefault: false, baseCode: 'es' },
+  { code: 'es-MX', label: 'Español (México)', flag: '🇲🇽', enabled: true, isDefault: false, baseCode: 'es' },
+  { code: 'es-GT', label: 'Español (Guatemala)', flag: '🇬🇹', enabled: true, isDefault: false, baseCode: 'es' },
+  { code: 'en', label: 'English', flag: '🇺🇸', enabled: true, isDefault: false, baseCode: null },
+  { code: 'fr', label: 'Français', flag: '🇫🇷', enabled: true, isDefault: false, baseCode: null },
+  { code: 'pt', label: 'Português', flag: '🇧🇷', enabled: true, isDefault: false, baseCode: null },
+];
+
+type Entries = Record<string, string>;
+
+const es: Entries = {
+  'nav.home': 'Inicio',
+  'nav.account': 'Mi cuenta',
+  'nav.membership': 'Mi Membresía',
+  'nav.users': 'Usuarios',
+  'nav.exit': 'Salir',
+  'nav.themeLight': 'Cambiar a tema claro',
+  'nav.themeDark': 'Cambiar a tema oscuro',
+  'nav.languageAria': 'Idioma / Language',
+
+  'login.title': 'Inicia sesión en Atleta x Gym',
+  'login.subtitle': 'Gestión de atletas, usuarios y roles del gimnasio',
+  'login.email': 'Correo electrónico',
+  'login.password': 'Contraseña',
+  'login.submit': 'Entrar',
+  'login.noAccount': '¿No tienes cuenta?',
+  'login.register': 'Regístrate',
+  'login.error': 'No se pudo iniciar sesión. Revisa tus credenciales.',
+
+  'register.title': 'Crea tu cuenta',
+  'register.subtitle': 'Únete a Atleta x Gym como atleta',
+  'register.firstName': 'Nombre',
+  'register.lastName': 'Apellido',
+  'register.document': 'Documento de identidad (cédula)',
+  'register.email': 'Correo electrónico',
+  'register.password': 'Contraseña',
+  'register.passwordPlaceholder': 'Mínimo 6 caracteres',
+  'register.confirmPassword': 'Confirmar contraseña',
+  'register.confirmPlaceholder': 'Repite la contraseña',
+  'register.cellphone': 'Celular (opcional)',
+  'register.gender': 'Género (opcional)',
+  'register.genderNone': 'Prefiero no decir',
+  'register.genderMale': 'Masculino',
+  'register.genderFemale': 'Femenino',
+  'register.genderOther': 'Otro',
+  'register.address': 'Dirección (opcional)',
+  'register.submit': 'Crear cuenta',
+  'register.haveAccount': '¿Ya tienes cuenta?',
+  'register.login': 'Inicia sesión',
+  'register.errName': 'El nombre y el apellido son obligatorios.',
+  'register.errEmail': 'Ingresa un correo electrónico válido.',
+  'register.errPasswordLen': 'La contraseña debe tener al menos 6 caracteres.',
+  'register.errPasswordMatch': 'Las contraseñas no coinciden.',
+  'register.success': '¡Cuenta creada! Bienvenido a Atleta x Gym',
+  'register.createdLogin': 'Cuenta creada. Inicia sesión para continuar.',
+  'register.failed': 'No se pudo crear la cuenta. Intenta de nuevo.',
+
+  'status.paid': 'Pagada',
+  'status.pending': 'Pendiente',
+  'status.rejected': 'Rechazada',
+  'status.pendingPayment': 'Pago pendiente',
+
+  'plan.yourPlan': 'Tu plan',
+  'plan.unavailable': 'No disponible',
+  'plan.selected': 'Seleccionado',
+  'plan.select': 'Seleccionar',
+  'plan.days': '{{count}} días',
+  'plan.sessions': '{{count}} sesiones',
+  'plan.continuous': 'Acceso continuo',
+
+  'hero.start': 'Inicio',
+  'hero.ends': 'Vence',
+  'hero.sessionsLeft': 'Sesiones restantes',
+  'hero.unlimited': 'Ilimitado',
+  'hero.amountPaid': 'Monto pagado',
+  'hero.daysLeft': '{{days}} de {{total}} días restantes',
+  'hero.expired': 'Membresía vencida',
+  'hero.expiresSoon': 'Tu membresía vence pronto. Considera renovar.',
+
+  'membership.title': 'Mi Membresía',
+  'membership.subtitle': 'Gestiona tu plan, compra o renueva y revisa tu historial',
+  'membership.noActive': 'Sin membresía activa',
+  'membership.noActiveDesc': 'Compra un plan para empezar a entrenar.',
+  'membership.buyTitle': 'Comprar o renovar',
+  'membership.planSelected': 'Plan seleccionado. Inicia la compra para continuar.',
+  'membership.selectPrompt': 'Selecciona un plan para continuar.',
+  'membership.startPurchase': 'Iniciar compra',
+  'membership.historyTitle': 'Historial de membresías',
+  'membership.historyError': 'No se pudo cargar el historial',
+  'membership.tryAgain': 'Intenta de nuevo.',
+  'membership.retry': 'Reintentar',
+  'membership.noHistory': 'Sin historial',
+  'membership.noHistoryDesc': 'Aún no tienes membresías registradas.',
+  'membership.colPlan': 'Plan',
+  'membership.colStart': 'Inicio',
+  'membership.colEnd': 'Vence',
+  'membership.colStatus': 'Estado',
+  'membership.colAmount': 'Monto',
+  'membership.purchaseError': 'No se pudo iniciar la compra',
+  'membership.purchaseRegistered': 'Compra registrada',
+
+  'home.pageTitle': 'Mi cuenta',
+  'home.pageSubtitle': 'Bienvenido a Atleta x Gym',
+  'home.profile': 'Mi perfil',
+  'home.noProfile': 'Aún no tienes un perfil',
+  'home.noProfileDesc': 'Pide en recepción que completen tu información personal.',
+  'home.profileError': 'No se pudo cargar tu perfil',
+  'home.firstName': 'Nombre',
+  'home.lastName': 'Apellido',
+  'home.document': 'Documento',
+  'home.cellphone': 'Celular',
+  'home.gender': 'Género',
+  'home.address': 'Dirección',
+  'home.account': 'Mi cuenta',
+  'home.agreement': 'Convenio UniPutumayo',
+  'home.title': 'Mi membresía',
+  'home.none': 'Aún no tienes membresía.',
+  'home.acquire': 'Adquirir una',
+  'home.viewRenew': 'Ver / renovar',
+  'home.expiresOn': 'Vence el {{date}}',
+
+  'pay.pageTitle': 'Resultado del pago',
+  'pay.paidTitle': '¡Pago aprobado!',
+  'pay.paidText': 'Tu membresía ya está activa. ¡A entrenar!',
+  'pay.rejectedTitle': 'Pago no aprobado',
+  'pay.rejectedText': 'La transacción fue rechazada o cancelada. No se realizó ningún cobro; puedes intentarlo de nuevo.',
+  'pay.pendingTitle': 'Confirmando tu pago…',
+  'pay.pendingText': 'Estamos esperando la confirmación de Wompi. Esto toma solo unos segundos.',
+  'pay.errorText': 'No pudimos consultar el estado de tu pago. Revisa Mi Membresía en unos minutos.',
+  'pay.stepSent': 'Pago enviado',
+  'pay.stepVerifying': 'Verificando',
+  'pay.stepActive': 'Membresía activa',
+  'pay.plan': 'Plan',
+  'pay.amount': 'Monto',
+  'pay.validUntil': 'Vigente hasta',
+  'pay.transaction': 'Transacción',
+  'pay.goMembership': 'Ir a Mi Membresía',
+  'pay.tryAgain': 'Intentar de nuevo',
+  'pay.goHome': 'Ir al inicio',
+
+  'dashboard.title': 'Inicio',
+  'dashboard.subtitle': 'Resumen general del sistema',
+  'dashboard.manageUsers': 'Gestionar usuarios',
+  'dashboard.users': 'Usuarios',
+  'dashboard.usersHint': 'Cuentas registradas',
+  'dashboard.roles': 'Roles',
+  'dashboard.rolesHint': 'Permisos del sistema',
+  'dashboard.people': 'Personas',
+  'dashboard.peopleHint': 'Perfiles de atletas',
+  'dashboard.unavailable': 'No disponible',
+  'dashboard.adminRequired': 'Requiere permisos de Admin',
+  'dashboard.yourAccount': 'Tu cuenta',
+  'dashboard.activeSession': 'Sesión activa como',
+  'dashboard.goUsers': 'Ir a usuarios',
+
+  'users.title': 'Usuarios',
+  'users.subtitle': 'Cuentas de acceso al sistema',
+  'users.newUser': 'Nuevo usuario',
+  'users.search': 'Buscar por correo o ID…',
+  'users.searchAria': 'Buscar usuarios',
+  'users.total': 'Total de usuarios',
+  'users.active': 'Activos',
+  'users.results': 'Resultados',
+  'users.colEmail': 'Correo',
+  'users.colRole': 'Rol',
+  'users.colStatus': 'Estado',
+  'users.colCreated': 'Creado',
+  'users.statusActive': 'Activo',
+  'users.statusInactive': 'Inactivo',
+  'users.deleteAria': 'Eliminar {{email}}',
+  'users.noAccess': 'No tienes acceso a este módulo',
+  'users.noAccessDesc': 'Consulta a un administrador si necesitas gestionar usuarios.',
+  'users.errEmailRole': 'Ingresa un correo válido y selecciona un rol.',
+  'users.errPassword': 'La contraseña debe tener al menos 6 caracteres.',
+  'users.created': 'Usuario creado correctamente',
+  'users.deleted': 'Usuario eliminado correctamente',
+  'users.createFailed': 'No se pudo crear el usuario',
+  'users.deleteFailed': 'No se pudo eliminar el usuario',
+  'users.loadFailed': 'No se pudieron cargar los usuarios',
+  'users.emptySearch': 'Sin resultados para «{{term}}»',
+  'users.emptyNone': 'Aún no hay usuarios',
+  'users.emptySearchDesc': 'Prueba con otro correo o identificador.',
+  'users.emptyNoneDesc': 'Crea el primer usuario con el botón «Nuevo usuario».',
+  'users.modalTitle': 'Nuevo usuario',
+  'users.modalSubtitle': 'La cuenta podrá iniciar sesión de inmediato.',
+  'users.email': 'Correo electrónico',
+  'users.password': 'Contraseña',
+  'users.passwordPlaceholder': 'Mínimo 6 caracteres',
+  'users.role': 'Rol',
+  'users.selectRole': 'Selecciona un rol…',
+  'users.loadingRoles': 'Cargando roles…',
+  'users.deleteTitle': 'Eliminar usuario',
+  'users.deleteMessage': 'Se eliminará la cuenta de {{email}}. Esta acción no se puede deshacer.',
+
+  'notFound.title': 'Página no encontrada',
+  'notFound.description': 'La ruta que buscas no existe o fue movida a otra sección.',
+  'notFound.back': 'Volver al inicio',
+
+  'ui.cancel': 'Cancelar',
+  'ui.save': 'Guardar',
+  'ui.delete': 'Eliminar',
+  'ui.close': 'Cerrar',
+  'ui.closeNotification': 'Cerrar notificación',
+  'ui.loading': 'Cargando',
+  'ui.dialog': 'Diálogo',
+  'ui.noResults': 'Sin resultados',
+  'ui.loadFailed': 'No se pudo cargar la información',
+  'ui.retry': 'Reintentar',
+  'ui.reload': 'Recargar página',
+  'ui.errorTitle': 'No se pudo cargar esta sección',
+  'ui.errorDescription': 'Ocurrió un error inesperado al mostrar el contenido. Puedes reintentar, recargar la página o volver a otra sección desde el menú.',
+  'ui.techDetail': 'Detalle técnico (solo en desarrollo)',
+};
+
+const en: Entries = {
+  'nav.home': 'Home',
+  'nav.account': 'My account',
+  'nav.membership': 'My Membership',
+  'nav.users': 'Users',
+  'nav.exit': 'Log out',
+  'nav.themeLight': 'Switch to light theme',
+  'nav.themeDark': 'Switch to dark theme',
+  'nav.languageAria': 'Language',
+
+  'login.title': 'Sign in to Atleta x Gym',
+  'login.subtitle': 'Athlete, user and role management for the gym',
+  'login.email': 'Email',
+  'login.password': 'Password',
+  'login.submit': 'Sign in',
+  'login.noAccount': "Don't have an account?",
+  'login.register': 'Sign up',
+  'login.error': 'Could not sign in. Check your credentials.',
+
+  'register.title': 'Create your account',
+  'register.subtitle': 'Join Atleta x Gym as an athlete',
+  'register.firstName': 'First name',
+  'register.lastName': 'Last name',
+  'register.document': 'ID number',
+  'register.email': 'Email',
+  'register.password': 'Password',
+  'register.passwordPlaceholder': 'At least 6 characters',
+  'register.confirmPassword': 'Confirm password',
+  'register.confirmPlaceholder': 'Repeat the password',
+  'register.cellphone': 'Mobile (optional)',
+  'register.gender': 'Gender (optional)',
+  'register.genderNone': 'Prefer not to say',
+  'register.genderMale': 'Male',
+  'register.genderFemale': 'Female',
+  'register.genderOther': 'Other',
+  'register.address': 'Address (optional)',
+  'register.submit': 'Create account',
+  'register.haveAccount': 'Already have an account?',
+  'register.login': 'Sign in',
+  'register.errName': 'First and last name are required.',
+  'register.errEmail': 'Enter a valid email address.',
+  'register.errPasswordLen': 'The password must be at least 6 characters.',
+  'register.errPasswordMatch': 'Passwords do not match.',
+  'register.success': 'Account created! Welcome to Atleta x Gym',
+  'register.createdLogin': 'Account created. Sign in to continue.',
+  'register.failed': 'Could not create the account. Please try again.',
+
+  'status.paid': 'Paid',
+  'status.pending': 'Pending',
+  'status.rejected': 'Rejected',
+  'status.pendingPayment': 'Payment pending',
+
+  'plan.yourPlan': 'Your plan',
+  'plan.unavailable': 'Unavailable',
+  'plan.selected': 'Selected',
+  'plan.select': 'Select',
+  'plan.days': '{{count}} days',
+  'plan.sessions': '{{count}} sessions',
+  'plan.continuous': 'Continuous access',
+
+  'hero.start': 'Start',
+  'hero.ends': 'Expires',
+  'hero.sessionsLeft': 'Sessions left',
+  'hero.unlimited': 'Unlimited',
+  'hero.amountPaid': 'Amount paid',
+  'hero.daysLeft': '{{days}} of {{total}} days left',
+  'hero.expired': 'Membership expired',
+  'hero.expiresSoon': 'Your membership expires soon. Consider renewing.',
+
+  'membership.title': 'My Membership',
+  'membership.subtitle': 'Manage your plan, buy or renew, and review your history',
+  'membership.noActive': 'No active membership',
+  'membership.noActiveDesc': 'Buy a plan to start training.',
+  'membership.buyTitle': 'Buy or renew',
+  'membership.planSelected': 'Plan selected. Start the purchase to continue.',
+  'membership.selectPrompt': 'Select a plan to continue.',
+  'membership.startPurchase': 'Start purchase',
+  'membership.historyTitle': 'Membership history',
+  'membership.historyError': 'Could not load the history',
+  'membership.tryAgain': 'Please try again.',
+  'membership.retry': 'Retry',
+  'membership.noHistory': 'No history',
+  'membership.noHistoryDesc': "You don't have any memberships yet.",
+  'membership.colPlan': 'Plan',
+  'membership.colStart': 'Start',
+  'membership.colEnd': 'Expires',
+  'membership.colStatus': 'Status',
+  'membership.colAmount': 'Amount',
+  'membership.purchaseError': 'Could not start the purchase',
+  'membership.purchaseRegistered': 'Purchase registered',
+
+  'home.pageTitle': 'My account',
+  'home.pageSubtitle': 'Welcome to Atleta x Gym',
+  'home.profile': 'My profile',
+  'home.noProfile': "You don't have a profile yet",
+  'home.noProfileDesc': 'Ask the front desk to complete your personal information.',
+  'home.profileError': 'Could not load your profile',
+  'home.firstName': 'First name',
+  'home.lastName': 'Last name',
+  'home.document': 'ID number',
+  'home.cellphone': 'Mobile',
+  'home.gender': 'Gender',
+  'home.address': 'Address',
+  'home.account': 'My account',
+  'home.agreement': 'UniPutumayo agreement',
+  'home.title': 'My membership',
+  'home.none': "You don't have a membership yet.",
+  'home.acquire': 'Get one',
+  'home.viewRenew': 'View / renew',
+  'home.expiresOn': 'Expires on {{date}}',
+
+  'pay.pageTitle': 'Payment result',
+  'pay.paidTitle': 'Payment approved!',
+  'pay.paidText': 'Your membership is now active. Time to train!',
+  'pay.rejectedTitle': 'Payment not approved',
+  'pay.rejectedText': 'The transaction was declined or cancelled. You were not charged; you can try again.',
+  'pay.pendingTitle': 'Confirming your payment…',
+  'pay.pendingText': "We're waiting for Wompi's confirmation. This only takes a few seconds.",
+  'pay.errorText': "We couldn't check your payment status. Check My Membership in a few minutes.",
+  'pay.stepSent': 'Payment sent',
+  'pay.stepVerifying': 'Verifying',
+  'pay.stepActive': 'Membership active',
+  'pay.plan': 'Plan',
+  'pay.amount': 'Amount',
+  'pay.validUntil': 'Valid until',
+  'pay.transaction': 'Transaction',
+  'pay.goMembership': 'Go to My Membership',
+  'pay.tryAgain': 'Try again',
+  'pay.goHome': 'Go to home',
+
+  'dashboard.title': 'Home',
+  'dashboard.subtitle': 'System overview',
+  'dashboard.manageUsers': 'Manage users',
+  'dashboard.users': 'Users',
+  'dashboard.usersHint': 'Registered accounts',
+  'dashboard.roles': 'Roles',
+  'dashboard.rolesHint': 'System permissions',
+  'dashboard.people': 'People',
+  'dashboard.peopleHint': 'Athlete profiles',
+  'dashboard.unavailable': 'Unavailable',
+  'dashboard.adminRequired': 'Requires Admin permissions',
+  'dashboard.yourAccount': 'Your account',
+  'dashboard.activeSession': 'Signed in as',
+  'dashboard.goUsers': 'Go to users',
+
+  'users.title': 'Users',
+  'users.subtitle': 'System access accounts',
+  'users.newUser': 'New user',
+  'users.search': 'Search by email or ID…',
+  'users.searchAria': 'Search users',
+  'users.total': 'Total users',
+  'users.active': 'Active',
+  'users.results': 'Results',
+  'users.colEmail': 'Email',
+  'users.colRole': 'Role',
+  'users.colStatus': 'Status',
+  'users.colCreated': 'Created',
+  'users.statusActive': 'Active',
+  'users.statusInactive': 'Inactive',
+  'users.deleteAria': 'Delete {{email}}',
+  'users.noAccess': "You don't have access to this module",
+  'users.noAccessDesc': 'Ask an administrator if you need to manage users.',
+  'users.errEmailRole': 'Enter a valid email and select a role.',
+  'users.errPassword': 'The password must be at least 6 characters.',
+  'users.created': 'User created successfully',
+  'users.deleted': 'User deleted successfully',
+  'users.createFailed': 'Could not create the user',
+  'users.deleteFailed': 'Could not delete the user',
+  'users.loadFailed': 'Could not load the users',
+  'users.emptySearch': 'No results for “{{term}}”',
+  'users.emptyNone': 'No users yet',
+  'users.emptySearchDesc': 'Try another email or ID.',
+  'users.emptyNoneDesc': 'Create the first user with the “New user” button.',
+  'users.modalTitle': 'New user',
+  'users.modalSubtitle': 'The account will be able to sign in right away.',
+  'users.email': 'Email',
+  'users.password': 'Password',
+  'users.passwordPlaceholder': 'At least 6 characters',
+  'users.role': 'Role',
+  'users.selectRole': 'Select a role…',
+  'users.loadingRoles': 'Loading roles…',
+  'users.deleteTitle': 'Delete user',
+  'users.deleteMessage': "{{email}}'s account will be deleted. This action cannot be undone.",
+
+  'notFound.title': 'Page not found',
+  'notFound.description': 'The page you are looking for does not exist or was moved.',
+  'notFound.back': 'Back to home',
+
+  'ui.cancel': 'Cancel',
+  'ui.save': 'Save',
+  'ui.delete': 'Delete',
+  'ui.close': 'Close',
+  'ui.closeNotification': 'Close notification',
+  'ui.loading': 'Loading',
+  'ui.dialog': 'Dialog',
+  'ui.noResults': 'No results',
+  'ui.loadFailed': 'Could not load the information',
+  'ui.retry': 'Retry',
+  'ui.reload': 'Reload page',
+  'ui.errorTitle': 'Could not load this section',
+  'ui.errorDescription': 'An unexpected error occurred while showing the content. You can retry, reload the page, or go to another section from the menu.',
+  'ui.techDetail': 'Technical detail (development only)',
+};
+
+const fr: Entries = {
+  'nav.home': 'Accueil',
+  'nav.account': 'Mon compte',
+  'nav.membership': 'Mon abonnement',
+  'nav.users': 'Utilisateurs',
+  'nav.exit': 'Déconnexion',
+  'nav.themeLight': 'Passer au thème clair',
+  'nav.themeDark': 'Passer au thème sombre',
+  'nav.languageAria': 'Langue',
+
+  'login.title': 'Connectez-vous à Atleta x Gym',
+  'login.subtitle': 'Gestion des athlètes, utilisateurs et rôles de la salle',
+  'login.email': 'E-mail',
+  'login.password': 'Mot de passe',
+  'login.submit': 'Se connecter',
+  'login.noAccount': "Vous n'avez pas de compte ?",
+  'login.register': "S'inscrire",
+  'login.error': 'Connexion impossible. Vérifiez vos identifiants.',
+
+  'register.title': 'Créez votre compte',
+  'register.subtitle': 'Rejoignez Atleta x Gym en tant qu’athlète',
+  'register.firstName': 'Prénom',
+  'register.lastName': 'Nom',
+  'register.document': "Pièce d'identité",
+  'register.email': 'E-mail',
+  'register.password': 'Mot de passe',
+  'register.passwordPlaceholder': 'Au moins 6 caractères',
+  'register.confirmPassword': 'Confirmer le mot de passe',
+  'register.confirmPlaceholder': 'Répétez le mot de passe',
+  'register.cellphone': 'Mobile (facultatif)',
+  'register.gender': 'Genre (facultatif)',
+  'register.genderNone': 'Je préfère ne pas le dire',
+  'register.genderMale': 'Homme',
+  'register.genderFemale': 'Femme',
+  'register.genderOther': 'Autre',
+  'register.address': 'Adresse (facultatif)',
+  'register.submit': 'Créer le compte',
+  'register.haveAccount': 'Vous avez déjà un compte ?',
+  'register.login': 'Se connecter',
+  'register.errName': 'Le prénom et le nom sont obligatoires.',
+  'register.errEmail': 'Saisissez une adresse e-mail valide.',
+  'register.errPasswordLen': 'Le mot de passe doit contenir au moins 6 caractères.',
+  'register.errPasswordMatch': 'Les mots de passe ne correspondent pas.',
+  'register.success': 'Compte créé ! Bienvenue chez Atleta x Gym',
+  'register.createdLogin': 'Compte créé. Connectez-vous pour continuer.',
+  'register.failed': 'Impossible de créer le compte. Réessayez.',
+
+  'status.paid': 'Payé',
+  'status.pending': 'En attente',
+  'status.rejected': 'Refusé',
+  'status.pendingPayment': 'Paiement en attente',
+
+  'plan.yourPlan': 'Votre offre',
+  'plan.unavailable': 'Indisponible',
+  'plan.selected': 'Sélectionné',
+  'plan.select': 'Sélectionner',
+  'plan.days': '{{count}} jours',
+  'plan.sessions': '{{count}} séances',
+  'plan.continuous': 'Accès continu',
+
+  'hero.start': 'Début',
+  'hero.ends': 'Expire',
+  'hero.sessionsLeft': 'Séances restantes',
+  'hero.unlimited': 'Illimité',
+  'hero.amountPaid': 'Montant payé',
+  'hero.daysLeft': '{{days}} jours restants sur {{total}}',
+  'hero.expired': 'Abonnement expiré',
+  'hero.expiresSoon': 'Votre abonnement expire bientôt. Pensez à le renouveler.',
+
+  'membership.title': 'Mon abonnement',
+  'membership.subtitle': 'Gérez votre offre, achetez ou renouvelez, et consultez votre historique',
+  'membership.noActive': 'Aucun abonnement actif',
+  'membership.noActiveDesc': 'Achetez une offre pour commencer à vous entraîner.',
+  'membership.buyTitle': 'Acheter ou renouveler',
+  'membership.planSelected': "Offre sélectionnée. Lancez l'achat pour continuer.",
+  'membership.selectPrompt': 'Sélectionnez une offre pour continuer.',
+  'membership.startPurchase': "Lancer l'achat",
+  'membership.historyTitle': 'Historique des abonnements',
+  'membership.historyError': "Impossible de charger l'historique",
+  'membership.tryAgain': 'Veuillez réessayer.',
+  'membership.retry': 'Réessayer',
+  'membership.noHistory': "Pas d'historique",
+  'membership.noHistoryDesc': "Vous n'avez encore aucun abonnement.",
+  'membership.colPlan': 'Offre',
+  'membership.colStart': 'Début',
+  'membership.colEnd': 'Expire',
+  'membership.colStatus': 'Statut',
+  'membership.colAmount': 'Montant',
+  'membership.purchaseError': "Impossible de lancer l'achat",
+  'membership.purchaseRegistered': 'Achat enregistré',
+
+  'home.pageTitle': 'Mon compte',
+  'home.pageSubtitle': 'Bienvenue chez Atleta x Gym',
+  'home.profile': 'Mon profil',
+  'home.noProfile': "Vous n'avez pas encore de profil",
+  'home.noProfileDesc': "Demandez à l'accueil de compléter vos informations personnelles.",
+  'home.profileError': 'Impossible de charger votre profil',
+  'home.firstName': 'Prénom',
+  'home.lastName': 'Nom',
+  'home.document': "Pièce d'identité",
+  'home.cellphone': 'Mobile',
+  'home.gender': 'Genre',
+  'home.address': 'Adresse',
+  'home.account': 'Mon compte',
+  'home.agreement': 'Convention UniPutumayo',
+  'home.title': 'Mon abonnement',
+  'home.none': "Vous n'avez pas encore d'abonnement.",
+  'home.acquire': 'En souscrire un',
+  'home.viewRenew': 'Voir / renouveler',
+  'home.expiresOn': 'Expire le {{date}}',
+
+  'pay.pageTitle': 'Résultat du paiement',
+  'pay.paidTitle': 'Paiement approuvé !',
+  'pay.paidText': "Votre abonnement est actif. À l'entraînement !",
+  'pay.rejectedTitle': 'Paiement non approuvé',
+  'pay.rejectedText': "La transaction a été refusée ou annulée. Aucun débit n'a été effectué ; vous pouvez réessayer.",
+  'pay.pendingTitle': 'Confirmation de votre paiement…',
+  'pay.pendingText': 'Nous attendons la confirmation de Wompi. Cela ne prend que quelques secondes.',
+  'pay.errorText': "Impossible de vérifier l'état de votre paiement. Consultez Mon abonnement dans quelques minutes.",
+  'pay.stepSent': 'Paiement envoyé',
+  'pay.stepVerifying': 'Vérification',
+  'pay.stepActive': 'Abonnement actif',
+  'pay.plan': 'Offre',
+  'pay.amount': 'Montant',
+  'pay.validUntil': "Valable jusqu'au",
+  'pay.transaction': 'Transaction',
+  'pay.goMembership': 'Aller à Mon abonnement',
+  'pay.tryAgain': 'Réessayer',
+  'pay.goHome': "Aller à l'accueil",
+
+  'dashboard.title': 'Accueil',
+  'dashboard.subtitle': 'Vue d’ensemble du système',
+  'dashboard.manageUsers': 'Gérer les utilisateurs',
+  'dashboard.users': 'Utilisateurs',
+  'dashboard.usersHint': 'Comptes enregistrés',
+  'dashboard.roles': 'Rôles',
+  'dashboard.rolesHint': 'Permissions du système',
+  'dashboard.people': 'Personnes',
+  'dashboard.peopleHint': "Profils d'athlètes",
+  'dashboard.unavailable': 'Indisponible',
+  'dashboard.adminRequired': 'Nécessite les droits Admin',
+  'dashboard.yourAccount': 'Votre compte',
+  'dashboard.activeSession': 'Connecté en tant que',
+  'dashboard.goUsers': 'Aller aux utilisateurs',
+
+  'users.title': 'Utilisateurs',
+  'users.subtitle': "Comptes d'accès au système",
+  'users.newUser': 'Nouvel utilisateur',
+  'users.search': 'Rechercher par e-mail ou ID…',
+  'users.searchAria': 'Rechercher des utilisateurs',
+  'users.total': "Total d'utilisateurs",
+  'users.active': 'Actifs',
+  'users.results': 'Résultats',
+  'users.colEmail': 'E-mail',
+  'users.colRole': 'Rôle',
+  'users.colStatus': 'Statut',
+  'users.colCreated': 'Créé le',
+  'users.statusActive': 'Actif',
+  'users.statusInactive': 'Inactif',
+  'users.deleteAria': 'Supprimer {{email}}',
+  'users.noAccess': "Vous n'avez pas accès à ce module",
+  'users.noAccessDesc': "Demandez à un administrateur si vous devez gérer les utilisateurs.",
+  'users.errEmailRole': 'Saisissez un e-mail valide et sélectionnez un rôle.',
+  'users.errPassword': 'Le mot de passe doit contenir au moins 6 caractères.',
+  'users.created': 'Utilisateur créé avec succès',
+  'users.deleted': 'Utilisateur supprimé avec succès',
+  'users.createFailed': "Impossible de créer l'utilisateur",
+  'users.deleteFailed': "Impossible de supprimer l'utilisateur",
+  'users.loadFailed': 'Impossible de charger les utilisateurs',
+  'users.emptySearch': 'Aucun résultat pour « {{term}} »',
+  'users.emptyNone': "Aucun utilisateur pour l'instant",
+  'users.emptySearchDesc': 'Essayez un autre e-mail ou identifiant.',
+  'users.emptyNoneDesc': 'Créez le premier utilisateur avec le bouton « Nouvel utilisateur ».',
+  'users.modalTitle': 'Nouvel utilisateur',
+  'users.modalSubtitle': 'Le compte pourra se connecter immédiatement.',
+  'users.email': 'E-mail',
+  'users.password': 'Mot de passe',
+  'users.passwordPlaceholder': 'Au moins 6 caractères',
+  'users.role': 'Rôle',
+  'users.selectRole': 'Sélectionnez un rôle…',
+  'users.loadingRoles': 'Chargement des rôles…',
+  'users.deleteTitle': "Supprimer l'utilisateur",
+  'users.deleteMessage': 'Le compte de {{email}} sera supprimé. Cette action est irréversible.',
+
+  'notFound.title': 'Page introuvable',
+  'notFound.description': "La page que vous cherchez n'existe pas ou a été déplacée.",
+  'notFound.back': "Retour à l'accueil",
+
+  'ui.cancel': 'Annuler',
+  'ui.save': 'Enregistrer',
+  'ui.delete': 'Supprimer',
+  'ui.close': 'Fermer',
+  'ui.closeNotification': 'Fermer la notification',
+  'ui.loading': 'Chargement',
+  'ui.dialog': 'Boîte de dialogue',
+  'ui.noResults': 'Aucun résultat',
+  'ui.loadFailed': 'Impossible de charger les informations',
+  'ui.retry': 'Réessayer',
+  'ui.reload': 'Recharger la page',
+  'ui.errorTitle': 'Impossible de charger cette section',
+  'ui.errorDescription': "Une erreur inattendue s'est produite. Vous pouvez réessayer, recharger la page ou aller vers une autre section depuis le menu.",
+  'ui.techDetail': 'Détail technique (développement uniquement)',
+};
+
+const pt: Entries = {
+  'nav.home': 'Início',
+  'nav.account': 'Minha conta',
+  'nav.membership': 'Minha assinatura',
+  'nav.users': 'Usuários',
+  'nav.exit': 'Sair',
+  'nav.themeLight': 'Mudar para tema claro',
+  'nav.themeDark': 'Mudar para tema escuro',
+  'nav.languageAria': 'Idioma',
+
+  'login.title': 'Entre no Atleta x Gym',
+  'login.subtitle': 'Gestão de atletas, usuários e perfis da academia',
+  'login.email': 'E-mail',
+  'login.password': 'Senha',
+  'login.submit': 'Entrar',
+  'login.noAccount': 'Não tem conta?',
+  'login.register': 'Cadastre-se',
+  'login.error': 'Não foi possível entrar. Verifique suas credenciais.',
+
+  'register.title': 'Crie sua conta',
+  'register.subtitle': 'Junte-se ao Atleta x Gym como atleta',
+  'register.firstName': 'Nome',
+  'register.lastName': 'Sobrenome',
+  'register.document': 'Documento de identidade',
+  'register.email': 'E-mail',
+  'register.password': 'Senha',
+  'register.passwordPlaceholder': 'Mínimo de 6 caracteres',
+  'register.confirmPassword': 'Confirmar senha',
+  'register.confirmPlaceholder': 'Repita a senha',
+  'register.cellphone': 'Celular (opcional)',
+  'register.gender': 'Gênero (opcional)',
+  'register.genderNone': 'Prefiro não dizer',
+  'register.genderMale': 'Masculino',
+  'register.genderFemale': 'Feminino',
+  'register.genderOther': 'Outro',
+  'register.address': 'Endereço (opcional)',
+  'register.submit': 'Criar conta',
+  'register.haveAccount': 'Já tem conta?',
+  'register.login': 'Entrar',
+  'register.errName': 'Nome e sobrenome são obrigatórios.',
+  'register.errEmail': 'Digite um e-mail válido.',
+  'register.errPasswordLen': 'A senha deve ter pelo menos 6 caracteres.',
+  'register.errPasswordMatch': 'As senhas não coincidem.',
+  'register.success': 'Conta criada! Bem-vindo ao Atleta x Gym',
+  'register.createdLogin': 'Conta criada. Entre para continuar.',
+  'register.failed': 'Não foi possível criar a conta. Tente novamente.',
+
+  'status.paid': 'Paga',
+  'status.pending': 'Pendente',
+  'status.rejected': 'Recusada',
+  'status.pendingPayment': 'Pagamento pendente',
+
+  'plan.yourPlan': 'Seu plano',
+  'plan.unavailable': 'Indisponível',
+  'plan.selected': 'Selecionado',
+  'plan.select': 'Selecionar',
+  'plan.days': '{{count}} dias',
+  'plan.sessions': '{{count}} sessões',
+  'plan.continuous': 'Acesso contínuo',
+
+  'hero.start': 'Início',
+  'hero.ends': 'Vence',
+  'hero.sessionsLeft': 'Sessões restantes',
+  'hero.unlimited': 'Ilimitado',
+  'hero.amountPaid': 'Valor pago',
+  'hero.daysLeft': '{{days}} de {{total}} dias restantes',
+  'hero.expired': 'Assinatura vencida',
+  'hero.expiresSoon': 'Sua assinatura vence em breve. Considere renovar.',
+
+  'membership.title': 'Minha assinatura',
+  'membership.subtitle': 'Gerencie seu plano, compre ou renove e veja seu histórico',
+  'membership.noActive': 'Sem assinatura ativa',
+  'membership.noActiveDesc': 'Compre um plano para começar a treinar.',
+  'membership.buyTitle': 'Comprar ou renovar',
+  'membership.planSelected': 'Plano selecionado. Inicie a compra para continuar.',
+  'membership.selectPrompt': 'Selecione um plano para continuar.',
+  'membership.startPurchase': 'Iniciar compra',
+  'membership.historyTitle': 'Histórico de assinaturas',
+  'membership.historyError': 'Não foi possível carregar o histórico',
+  'membership.tryAgain': 'Tente novamente.',
+  'membership.retry': 'Tentar novamente',
+  'membership.noHistory': 'Sem histórico',
+  'membership.noHistoryDesc': 'Você ainda não tem assinaturas registradas.',
+  'membership.colPlan': 'Plano',
+  'membership.colStart': 'Início',
+  'membership.colEnd': 'Vence',
+  'membership.colStatus': 'Status',
+  'membership.colAmount': 'Valor',
+  'membership.purchaseError': 'Não foi possível iniciar a compra',
+  'membership.purchaseRegistered': 'Compra registrada',
+
+  'home.pageTitle': 'Minha conta',
+  'home.pageSubtitle': 'Bem-vindo ao Atleta x Gym',
+  'home.profile': 'Meu perfil',
+  'home.noProfile': 'Você ainda não tem um perfil',
+  'home.noProfileDesc': 'Peça na recepção para completarem suas informações pessoais.',
+  'home.profileError': 'Não foi possível carregar seu perfil',
+  'home.firstName': 'Nome',
+  'home.lastName': 'Sobrenome',
+  'home.document': 'Documento',
+  'home.cellphone': 'Celular',
+  'home.gender': 'Gênero',
+  'home.address': 'Endereço',
+  'home.account': 'Minha conta',
+  'home.agreement': 'Convênio UniPutumayo',
+  'home.title': 'Minha assinatura',
+  'home.none': 'Você ainda não tem assinatura.',
+  'home.acquire': 'Adquirir uma',
+  'home.viewRenew': 'Ver / renovar',
+  'home.expiresOn': 'Vence em {{date}}',
+
+  'pay.pageTitle': 'Resultado do pagamento',
+  'pay.paidTitle': 'Pagamento aprovado!',
+  'pay.paidText': 'Sua assinatura já está ativa. Hora de treinar!',
+  'pay.rejectedTitle': 'Pagamento não aprovado',
+  'pay.rejectedText': 'A transação foi recusada ou cancelada. Nenhuma cobrança foi feita; você pode tentar novamente.',
+  'pay.pendingTitle': 'Confirmando seu pagamento…',
+  'pay.pendingText': 'Estamos aguardando a confirmação da Wompi. Leva apenas alguns segundos.',
+  'pay.errorText': 'Não conseguimos consultar o status do pagamento. Veja Minha assinatura em alguns minutos.',
+  'pay.stepSent': 'Pagamento enviado',
+  'pay.stepVerifying': 'Verificando',
+  'pay.stepActive': 'Assinatura ativa',
+  'pay.plan': 'Plano',
+  'pay.amount': 'Valor',
+  'pay.validUntil': 'Válida até',
+  'pay.transaction': 'Transação',
+  'pay.goMembership': 'Ir para Minha assinatura',
+  'pay.tryAgain': 'Tentar novamente',
+  'pay.goHome': 'Ir para o início',
+
+  'dashboard.title': 'Início',
+  'dashboard.subtitle': 'Resumo geral do sistema',
+  'dashboard.manageUsers': 'Gerenciar usuários',
+  'dashboard.users': 'Usuários',
+  'dashboard.usersHint': 'Contas registradas',
+  'dashboard.roles': 'Perfis',
+  'dashboard.rolesHint': 'Permissões do sistema',
+  'dashboard.people': 'Pessoas',
+  'dashboard.peopleHint': 'Perfis de atletas',
+  'dashboard.unavailable': 'Indisponível',
+  'dashboard.adminRequired': 'Requer permissões de Admin',
+  'dashboard.yourAccount': 'Sua conta',
+  'dashboard.activeSession': 'Sessão ativa como',
+  'dashboard.goUsers': 'Ir para usuários',
+
+  'users.title': 'Usuários',
+  'users.subtitle': 'Contas de acesso ao sistema',
+  'users.newUser': 'Novo usuário',
+  'users.search': 'Buscar por e-mail ou ID…',
+  'users.searchAria': 'Buscar usuários',
+  'users.total': 'Total de usuários',
+  'users.active': 'Ativos',
+  'users.results': 'Resultados',
+  'users.colEmail': 'E-mail',
+  'users.colRole': 'Perfil',
+  'users.colStatus': 'Status',
+  'users.colCreated': 'Criado em',
+  'users.statusActive': 'Ativo',
+  'users.statusInactive': 'Inativo',
+  'users.deleteAria': 'Excluir {{email}}',
+  'users.noAccess': 'Você não tem acesso a este módulo',
+  'users.noAccessDesc': 'Consulte um administrador se precisar gerenciar usuários.',
+  'users.errEmailRole': 'Digite um e-mail válido e selecione um perfil.',
+  'users.errPassword': 'A senha deve ter pelo menos 6 caracteres.',
+  'users.created': 'Usuário criado com sucesso',
+  'users.deleted': 'Usuário excluído com sucesso',
+  'users.createFailed': 'Não foi possível criar o usuário',
+  'users.deleteFailed': 'Não foi possível excluir o usuário',
+  'users.loadFailed': 'Não foi possível carregar os usuários',
+  'users.emptySearch': 'Sem resultados para «{{term}}»',
+  'users.emptyNone': 'Ainda não há usuários',
+  'users.emptySearchDesc': 'Tente outro e-mail ou identificador.',
+  'users.emptyNoneDesc': 'Crie o primeiro usuário com o botão «Novo usuário».',
+  'users.modalTitle': 'Novo usuário',
+  'users.modalSubtitle': 'A conta poderá entrar imediatamente.',
+  'users.email': 'E-mail',
+  'users.password': 'Senha',
+  'users.passwordPlaceholder': 'Mínimo de 6 caracteres',
+  'users.role': 'Perfil',
+  'users.selectRole': 'Selecione um perfil…',
+  'users.loadingRoles': 'Carregando perfis…',
+  'users.deleteTitle': 'Excluir usuário',
+  'users.deleteMessage': 'A conta de {{email}} será excluída. Esta ação não pode ser desfeita.',
+
+  'notFound.title': 'Página não encontrada',
+  'notFound.description': 'A página que você procura não existe ou foi movida.',
+  'notFound.back': 'Voltar ao início',
+
+  'ui.cancel': 'Cancelar',
+  'ui.save': 'Salvar',
+  'ui.delete': 'Excluir',
+  'ui.close': 'Fechar',
+  'ui.closeNotification': 'Fechar notificação',
+  'ui.loading': 'Carregando',
+  'ui.dialog': 'Diálogo',
+  'ui.noResults': 'Sem resultados',
+  'ui.loadFailed': 'Não foi possível carregar as informações',
+  'ui.retry': 'Tentar novamente',
+  'ui.reload': 'Recarregar página',
+  'ui.errorTitle': 'Não foi possível carregar esta seção',
+  'ui.errorDescription': 'Ocorreu um erro inesperado ao exibir o conteúdo. Você pode tentar novamente, recarregar a página ou ir para outra seção pelo menu.',
+  'ui.techDetail': 'Detalhe técnico (somente em desenvolvimento)',
+};
+
+export const SEED_TRANSLATIONS: Record<string, Record<string, Entries>> = {
+  es: { gym: es },
+  en: { gym: en },
+  fr: { gym: fr },
+  pt: { gym: pt },
+};
+</file>
+
+<file path="src/i18n/i18n.controller.ts">
+import { Body, Controller, Get, Param, Put, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { I18nService } from './i18n.service.js';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
+import { RolesGuard } from '../auth/guards/roles.guard.js';
+import { Roles } from '../auth/decorators/roles.decorator.js';
+
+@ApiTags('platform (idiomas y traducciones)')
+@Controller('platform')
+export class I18nController {
+  constructor(private readonly i18nService: I18nService) {}
+
+  @Get('languages')
+  @ApiOperation({ summary: 'Idiomas disponibles (público)' })
+  getLanguages() {
+    return this.i18nService.getLanguages();
+  }
+
+  @Get('translations/:lang/:namespace')
+  @ApiOperation({ summary: 'Textos de interfaz de un idioma/namespace (público)' })
+  getTranslations(@Param('lang') lang: string, @Param('namespace') namespace: string) {
+    return this.i18nService.getTranslations(lang, namespace);
+  }
+
+  @Put('translations/:lang/:namespace')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('Admin', 'SuperAdmin')
+  @ApiOperation({ summary: 'Crear/actualizar textos de interfaz (Admin/SuperAdmin)' })
+  upsert(
+    @Param('lang') lang: string,
+    @Param('namespace') namespace: string,
+    @Body() entries: Record<string, string>,
+  ) {
+    return this.i18nService.upsertTranslations(lang, namespace, entries);
+  }
+}
+</file>
+
+<file path="src/i18n/i18n.module.ts">
+import { Module } from '@nestjs/common';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { LanguageEntity } from './entities/language.entity.js';
+import { TranslationEntity } from './entities/translation.entity.js';
+import { I18nService } from './i18n.service.js';
+import { I18nController } from './i18n.controller.js';
+import { I18nSeeder } from './i18n.seeder.js';
+
+@Module({
+  imports: [TypeOrmModule.forFeature([LanguageEntity, TranslationEntity])],
+  controllers: [I18nController],
+  providers: [I18nService, I18nSeeder],
+  exports: [I18nService],
+})
+export class I18nModule {}
+</file>
+
+<file path="src/i18n/i18n.seeder.ts">
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { LanguageEntity } from './entities/language.entity.js';
+import { TranslationEntity } from './entities/translation.entity.js';
+import { SEED_LANGUAGES, SEED_TRANSLATIONS } from './seed/translations.seed.js';
+
+/**
+ * Carga inicial de idiomas y textos de interfaz. Solo inserta lo que falta:
+ * los textos editados después en la base de datos nunca se sobrescriben.
+ */
+@Injectable()
+export class I18nSeeder implements OnModuleInit {
+  private readonly logger = new Logger(I18nSeeder.name);
+
+  constructor(
+    @InjectRepository(LanguageEntity)
+    private readonly languageRepo: Repository<LanguageEntity>,
+    @InjectRepository(TranslationEntity)
+    private readonly translationRepo: Repository<TranslationEntity>,
+  ) {}
+
+  async onModuleInit() {
+    for (const lang of SEED_LANGUAGES) {
+      if (!(await this.languageRepo.findOne({ where: { code: lang.code } }))) {
+        await this.languageRepo.save(this.languageRepo.create(lang));
+      }
+    }
+
+    let inserted = 0;
+    for (const [code, namespaces] of Object.entries(SEED_TRANSLATIONS)) {
+      for (const [namespace, entries] of Object.entries(namespaces)) {
+        const existing = await this.translationRepo.find({ where: { languageCode: code, namespace } });
+        const known = new Set(existing.map((e) => e.key));
+        const missing = Object.entries(entries)
+          .filter(([key]) => !known.has(key))
+          .map(([key, value]) => this.translationRepo.create({ languageCode: code, namespace, key, value }));
+        if (missing.length) {
+          await this.translationRepo.save(missing);
+          inserted += missing.length;
+        }
+      }
+    }
+    if (inserted) this.logger.log(`Traducciones cargadas: ${inserted} textos nuevos.`);
+  }
+}
+</file>
+
+<file path="src/i18n/i18n.service.ts">
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { LanguageEntity } from './entities/language.entity.js';
+import { TranslationEntity } from './entities/translation.entity.js';
+
+@Injectable()
+export class I18nService {
+  constructor(
+    @InjectRepository(LanguageEntity)
+    private readonly languageRepo: Repository<LanguageEntity>,
+    @InjectRepository(TranslationEntity)
+    private readonly translationRepo: Repository<TranslationEntity>,
+  ) {}
+
+  async getLanguages() {
+    const languages = await this.languageRepo.find({ order: { code: 'ASC' } });
+    const def = languages.find((l) => l.isDefault)?.code ?? 'es';
+    return {
+      defaultLanguage: def,
+      languages: languages.map((l) => ({
+        code: l.code,
+        label: l.label,
+        flag: l.flag,
+        enabled: l.enabled,
+        isVariant: !!l.baseCode,
+      })),
+    };
+  }
+
+  /** Textos (clave -> valor) de un idioma y namespace; las variantes heredan de su idioma base. */
+  async getTranslations(code: string, namespace: string): Promise<Record<string, string>> {
+    const language = await this.languageRepo.findOne({ where: { code } });
+    if (!language) throw new NotFoundException(`Idioma no soportado: ${code}`);
+
+    const result: Record<string, string> = {};
+    const codes = language.baseCode ? [language.baseCode, code] : [code];
+    for (const c of codes) {
+      const rows = await this.translationRepo.find({ where: { languageCode: c, namespace } });
+      for (const row of rows) result[row.key] = row.value;
+    }
+    return result;
+  }
+
+  /** Crea o actualiza textos (uso administrativo). */
+  async upsertTranslations(code: string, namespace: string, entries: Record<string, string>) {
+    const language = await this.languageRepo.findOne({ where: { code } });
+    if (!language) throw new NotFoundException(`Idioma no soportado: ${code}`);
+
+    let count = 0;
+    for (const [key, value] of Object.entries(entries)) {
+      if (typeof value !== 'string') continue;
+      const existing = await this.translationRepo.findOne({ where: { languageCode: code, namespace, key } });
+      if (existing) {
+        existing.value = value;
+        await this.translationRepo.save(existing);
+      } else {
+        await this.translationRepo.save(this.translationRepo.create({ languageCode: code, namespace, key, value }));
+      }
+      count++;
+    }
+    return { updated: count };
+  }
+}
 </file>
 
 <file path="src/mails/templates/reset-password.hbs">
@@ -968,8 +2609,8 @@ export class MembershipPlanEntity {
   @Column({ type: 'text', nullable: true })
   description: string;
 
-  @Column({ type: 'decimal', precision: 10, scale: 2 })
-  price: number; // Ej: 70000, 60000, 56000, etc.
+  @Column({ type: 'decimal', precision: 10, scale: 2, default: 0 })
+  price: number;
 
   @Column({ 
     type: 'enum', 
@@ -1059,12 +2700,11 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { MembershipPlanEntity } from './entities/membership-plan.entity.js';
 import { MembershipPlansService } from './membership-plans.service.js';
 import { MembershipPlansController } from './membership-plans.controller.js';
-import { MembershipPlansSeeder } from './membership-plans.seeder.js'; 
 
 @Module({
   imports: [TypeOrmModule.forFeature([MembershipPlanEntity])],
   controllers: [MembershipPlansController],
-  providers: [MembershipPlansService, MembershipPlansSeeder],
+  providers: [MembershipPlansService],
   exports: [MembershipPlansService],
 })
 export class MembershipPlansModule {}
@@ -1198,6 +2838,100 @@ export class MembershipPlansService {
 }
 </file>
 
+<file path="src/payments-audit/schemas/payment-transaction.schema.ts">
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document } from 'mongoose';
+
+@Schema({ timestamps: true, collection: 'payment_transactions' })
+export class PaymentTransaction extends Document {
+  @Prop({ required: true, index: true })
+  membershipId: string; // Relación lógica con la membresía en MySQL
+
+  @Prop({ required: true, unique: true })
+  reference: string; // Referencia única enviada a Wompi (ej. ATLETA-GYM-uuid)
+
+  @Prop({ required: true })
+  amountInCents: number;
+
+  @Prop({ required: true, default: 'COP' })
+  currency: string;
+
+  @Prop({ required: true, default: 'PENDING' })
+  status: string; // PENDING, APPROVED, DECLINED, ERROR
+
+  @Prop({ type: Object, required: false })
+  gatewayResponse?: Record<string, any>; // El JSON completo que devuelva o notifique Wompi
+}
+
+export const PaymentTransactionSchema = SchemaFactory.createForClass(PaymentTransaction);
+</file>
+
+<file path="src/payments-audit/payments-audit.module.ts">
+import { Module } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import { PaymentTransaction, PaymentTransactionSchema } from './schemas/payment-transaction.schema.js';
+import { PaymentsAuditService } from './payments-audit.service.js';
+
+
+@Module({
+  imports: [
+    MongooseModule.forFeature([
+      { name: PaymentTransaction.name, schema: PaymentTransactionSchema },
+    ]),
+  ],
+  providers: [PaymentsAuditService],
+  exports: [PaymentsAuditService], 
+})
+export class PaymentsAuditModule {}
+</file>
+
+<file path="src/payments-audit/payments-audit.service.ts">
+import { Injectable, Logger } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { PaymentTransaction } from './schemas/payment-transaction.schema.js';
+
+@Injectable()
+export class PaymentsAuditService {
+  private readonly logger = new Logger(PaymentsAuditService.name);
+
+  constructor(
+    @InjectModel(PaymentTransaction.name)
+    private readonly paymentTransactionModel: Model<PaymentTransaction>,
+  ) {}
+
+  async createTransaction(data: {
+    membershipId: string;
+    reference: string;
+    amountInCents: number;
+    currency: string;
+    status: string;
+    gatewayResponse?: Record<string, any>;
+  }) {
+    try {
+      const transaction = new this.paymentTransactionModel(data);
+      return await transaction.save();
+    } catch (error: any) {
+      this.logger.warn(`No se pudo registrar la auditoría de pago (MongoDB no disponible): ${error?.message ?? error}`);
+      return null;
+    }
+  }
+
+  async updateTransactionStatusByReference(reference: string, status: string, gatewayResponse: Record<string, any>) {
+    try {
+      return await this.paymentTransactionModel.findOneAndUpdate(
+        { reference },
+        { status, gatewayResponse },
+        { returnDocument: 'after' },
+      );
+    } catch (error: any) {
+      this.logger.warn(`No se pudo actualizar la auditoría de pago (MongoDB no disponible): ${error?.message ?? error}`);
+      return null;
+    }
+  }
+}
+</file>
+
 <file path="src/people/dtos/update-people.dto.ts">
 import { IsString, IsOptional } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
@@ -1250,7 +2984,7 @@ export class PersonEntity {
   user_id?: number;
 
   @Column({ type: 'varchar', length: 30, unique: true, nullable: true, name: 'document_number' })
-  documentNumber?: string; // Cédula o documento (esencial para la recepción)
+  documentNumber?: string;
 
   @Column({ type: 'varchar', length: 100, name: 'first_name' })
   firstName: string;
@@ -1280,6 +3014,9 @@ export class PersonEntity {
   @OneToMany(() => UserMembershipEntity, (membership) => membership.person)
   memberships: UserMembershipEntity[];
 
+  @Column({ name: 'access_code', type: 'varchar', length: 5, unique: true, nullable: true })
+  accessCode: string | null;
+
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
 
@@ -1288,8 +3025,50 @@ export class PersonEntity {
 }
 </file>
 
+<file path="src/people/helpers/access-code.helper.ts">
+import { randomInt } from 'crypto';
+import { Repository } from 'typeorm';
+import * as QRCode from 'qrcode';
+import { PersonEntity } from '../entities/person.entity.js';
+
+export async function generateUniqueFiveDigitCode(
+  personRepository: Repository<PersonEntity>,
+): Promise<string> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const code = randomInt(0, 100000).toString().padStart(5, '0');
+    const exists = await personRepository.exists({ where: { accessCode: code } });
+    if (!exists) {
+      return code;
+    }
+  }
+  throw new Error('No se pudo generar un código único de 5 dígitos');
+}
+
+export async function generateCardQrDataUrl(accessCode: string): Promise<{
+  accessCode: string;
+  qrPayload: string;
+  qrDataUrl: string;
+}> {
+  const normalizedCode = accessCode.trim();
+  // El QR responde directamente a los 5 dígitos del código
+  const qrPayload = normalizedCode;
+
+  const qrDataUrl = await QRCode.toDataURL(qrPayload, {
+    width: 256,
+    margin: 2,
+    errorCorrectionLevel: 'M',
+  });
+
+  return {
+    accessCode: normalizedCode,
+    qrPayload,
+    qrDataUrl,
+  };
+}
+</file>
+
 <file path="src/people/people.controller.ts">
-import { Controller, Get, Post, Patch, Param, Body, Req, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Param, Body, Req, UseGuards, ParseIntPipe } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { PeopleService } from './people.service.js';
 import { UpdatePeopleDto } from './dtos/update-people.dto.js';
@@ -1347,6 +3126,11 @@ export class PeopleController {
     const currentUser = req.user; 
     return this.peopleService.actualizarPersona(+id, dto, currentUser);
   }
+
+  @Get(':id/card')
+  getCard(@Param('id', ParseIntPipe) id: number, @Req() req: any) {
+  return this.peopleService.obtenerTarjetaPorId(id, req.user);
+}
 }
 </file>
 
@@ -1372,6 +3156,11 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { PersonEntity } from './entities/person.entity.js';
 import { UpdatePeopleDto } from './dtos/update-people.dto.js';
+import { STAFF_ROLES } from '../config/roles.constants.js';
+import {
+  generateUniqueFiveDigitCode,
+  generateCardQrDataUrl,
+} from './helpers/access-code.helper.js';
 
 @Injectable()
 export class PeopleService {
@@ -1380,17 +3169,24 @@ export class PeopleService {
     private readonly personRepository: Repository<PersonEntity>,
   ) {}
 
-  async create(dto: { 
-    user_id?: number; 
-    documentNumber?: string; // <--- Añadido aquí
-    firstName: string; 
-    firstLastName: string; 
-    cellphone?: string; 
-    address?: string; 
-    gender?: string; 
-    avatarUrl?: string 
+  async create(dto: {
+    user_id?: number;
+    documentNumber?: string;
+    accessCode?: string;
+    firstName: string;
+    firstLastName: string;
+    cellphone?: string;
+    address?: string;
+    gender?: string;
+    avatarUrl?: string;
   }) {
-    const newPerson = this.personRepository.create(dto);
+    const accessCode =
+      dto.accessCode?.trim() || (await generateUniqueFiveDigitCode(this.personRepository));
+
+    const newPerson = this.personRepository.create({
+      ...dto,
+      accessCode,
+    });
     return await this.personRepository.save(newPerson);
   }
 
@@ -1413,16 +3209,34 @@ export class PeopleService {
     return persona;
   }
 
-  // NUEVO: Método útil para buscar clientes presenciales o digitales por su cédula en recepción
   async obtenerPersonaPorDocumento(documentNumber: string): Promise<PersonEntity> {
+    const cleanDoc = documentNumber.replace(/\D/g, '').trim();
     const persona = await this.personRepository.findOne({
-      where: { documentNumber },
+      where: { documentNumber: cleanDoc },
       relations: { user: true },
     });
     if (!persona) {
       throw new NotFoundException('Persona no encontrada con este número de documento');
     }
     return persona;
+  }
+
+  async obtenerPersonaPorCodigoODocumento(codeOrDocument: string): Promise<PersonEntity | null> {
+    const digits = codeOrDocument.replace(/\D/g, '').trim();
+    if (!digits) return null;
+
+    if (digits.length === 5) {
+      const byCode = await this.personRepository.findOne({
+        where: { accessCode: digits },
+        relations: { user: true },
+      });
+      if (byCode) return byCode;
+    }
+
+    return await this.personRepository.findOne({
+      where: { documentNumber: digits },
+      relations: { user: true },
+    });
   }
 
   async obtenerPersonaPorId(id: number): Promise<PersonEntity> {
@@ -1436,29 +3250,73 @@ export class PeopleService {
     return persona;
   }
 
-  async actualizarPersona(idFromParam: number, dto: UpdatePeopleDto & { documentNumber?: string }, currentUser: any) {
-    const isOwner = Number(idFromParam) === Number(currentUser.user_id);
-    const isAdmin = currentUser.rolIds?.includes(1) || currentUser.roles?.includes('Admin');
+  async obtenerTarjetaPorId(id: number, currentUser?: any) {
+    const persona = await this.obtenerPersonaPorId(Number(id));
 
-    if (!isOwner && !isAdmin) {
-      throw new ForbiddenException('No tienes permisos para actualizar esta persona');
+    if (currentUser) {
+      const userRoles: string[] = Array.isArray(currentUser?.roles) ? currentUser.roles : [];
+      const isOwner =
+        persona.user_id !== undefined && Number(persona.user_id) === Number(currentUser?.user_id);
+      const isStaff = userRoles.some((role) => STAFF_ROLES.includes(role as any));
+
+      if (!isOwner && !isStaff) {
+        throw new ForbiddenException('No tienes permisos para consultar esta tarjeta');
+      }
     }
 
-    const persona = await this.personRepository.findOne({ where: { user_id: idFromParam } });
+    if (!persona.accessCode) {
+      persona.accessCode = await generateUniqueFiveDigitCode(this.personRepository);
+      await this.personRepository.save(persona);
+    }
+
+    const qr = await generateCardQrDataUrl(persona.accessCode);
+
+    return {
+      personId: persona.id,
+      fullName: `${persona.firstName} ${persona.firstLastName}`.trim(),
+      documentNumber: persona.documentNumber,
+      ...qr,
+    };
+  }
+
+  async actualizarPersona(
+    idFromParam: number,
+    dto: UpdatePeopleDto & { documentNumber?: string; isStudentDiscount?: boolean },
+    currentUser: any,
+  ) {
+    const persona = await this.personRepository.findOne({ where: { id: Number(idFromParam) } });
     if (!persona) {
       throw new NotFoundException('Persona no encontrada');
     }
 
-    if (dto.documentNumber) persona.documentNumber = dto.documentNumber; // <--- Permitir actualizar cédula si es admin
-    if (dto.firstName) persona.firstName = dto.firstName;
-    if (dto.firstLastName) persona.firstLastName = dto.firstLastName;
-    if (dto.cellphone) persona.cellphone = dto.cellphone;
-    if (dto.address) persona.address = dto.address;
-    if (dto.gender) persona.gender = dto.gender;
+    const userRoles: string[] = Array.isArray(currentUser?.roles) ? currentUser.roles : [];
+    const isOwner =
+      persona.user_id !== undefined && Number(persona.user_id) === Number(currentUser?.user_id);
+    const isStaff = userRoles.some((role) => STAFF_ROLES.includes(role as any));
+
+    if (!isOwner && !isStaff) {
+      throw new ForbiddenException('No tienes permisos para actualizar esta persona');
+    }
+
+    if (dto.documentNumber && isStaff) {
+      persona.documentNumber = dto.documentNumber.replace(/\D/g, '').trim();
+    }
+    if (typeof dto.isStudentDiscount === 'boolean' && isStaff) {
+      persona.isStudentDiscount = dto.isStudentDiscount;
+    }
+    if (dto.firstName !== undefined) persona.firstName = dto.firstName;
+    if (dto.firstLastName !== undefined) persona.firstLastName = dto.firstLastName;
+    if (dto.cellphone !== undefined) persona.cellphone = dto.cellphone;
+    if (dto.address !== undefined) persona.address = dto.address;
+    if (dto.gender !== undefined) persona.gender = dto.gender;
     if (dto.avatarUrl !== undefined) persona.avatarUrl = dto.avatarUrl;
 
+    if (!persona.accessCode) {
+      persona.accessCode = await generateUniqueFiveDigitCode(this.personRepository);
+    }
+
     await this.personRepository.save(persona);
-    return { message: 'Información de la persona actualizada correctamente' };
+    return { message: 'Información de la persona actualizada correctamente', person: persona };
   }
 }
 </file>
@@ -1606,7 +3464,7 @@ export class RolesService implements OnModuleInit {
 </file>
 
 <file path="src/user-memberships/dtos/create-user-membership.dto.ts">
-import { IsNotEmpty, IsUUID, IsEmail, IsOptional, IsString, IsBoolean } from 'class-validator';
+import { IsNotEmpty, IsUUID, IsEmail, IsOptional, IsString, IsBoolean, IsIn } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class CreateUserMembershipDto {
@@ -1646,7 +3504,7 @@ export class CreateUserMembershipDto {
   isStudentDiscount?: boolean;
 
   @ApiPropertyOptional({ description: 'Tipo de pago: "wompi" (online) o "manual" (efectivo/nequi en recepción)' })
-  @IsString()
+  @IsIn(['wompi', 'manual'])
   @IsOptional()
   paymentType?: 'wompi' | 'manual';
 }
@@ -1678,10 +3536,10 @@ export class UserMembershipEntity {
   @JoinColumn({ name: 'membership_plan_id' })
   membershipPlan: MembershipPlanEntity;
 
-  @Column({ type: 'timestamp', name: 'start_date' })
+  @Column({ type: 'datetime', name: 'start_date' })
   startDate: Date;
 
-  @Column({ type: 'timestamp', name: 'end_date' })
+  @Column({ type: 'datetime', name: 'end_date' })
   endDate: Date;
 
   @Column({ type: 'int', name: 'sessions_remaining', nullable: true })
@@ -1706,19 +3564,141 @@ export class UserMembershipEntity {
 }
 </file>
 
+<file path="src/user-memberships/membership-status.helper.ts">
+import { PlanType } from '../membership-plans/entities/membership-plan.entity.js';
+import { PaymentStatus, UserMembershipEntity } from './entities/user-membership.entity.js';
+
+export type EffectiveMembershipStatus =
+  | 'ACTIVE'
+  | 'EXPIRING_SOON'
+  | 'EXPIRED'
+  | 'EXHAUSTED'
+  | 'PENDING_PAYMENT'
+  | 'REJECTED';
+
+export interface MembershipEvaluation {
+  effectiveStatus: EffectiveMembershipStatus;
+  isUsableForAccess: boolean;
+  daysRemaining: number;
+  sessionsRemaining: number | null;
+  reason: string;
+}
+
+const EXPIRING_SOON_DAYS = 5;
+
+export function evaluateMembership(
+  membership: UserMembershipEntity,
+  now: Date = new Date(),
+): MembershipEvaluation {
+  const endTime = new Date(membership.endDate).getTime();
+  const msRemaining = Math.max(0, endTime - now.getTime());
+  const daysRemaining = Math.ceil(msRemaining / (1000 * 60 * 60 * 24));
+  const isExpiredByDate = endTime <= now.getTime();
+
+  const isSessionPlan = membership.membershipPlan?.planType === PlanType.SESSION;
+  const sessionsRemaining = isSessionPlan ? (membership.sessionsRemaining ?? 0) : null;
+  const isExhaustedBySessions = isSessionPlan && (sessionsRemaining ?? 0) <= 0;
+
+  if (membership.paymentStatus === PaymentStatus.PENDING) {
+    return {
+      effectiveStatus: 'PENDING_PAYMENT',
+      isUsableForAccess: false,
+      daysRemaining,
+      sessionsRemaining,
+      reason: 'El pago de la membresía aún está pendiente de confirmación.',
+    };
+  }
+
+  if (membership.paymentStatus === PaymentStatus.REJECTED) {
+    return {
+      effectiveStatus: 'REJECTED',
+      isUsableForAccess: false,
+      daysRemaining,
+      sessionsRemaining,
+      reason: 'El pago de la membresía fue rechazado o cancelado.',
+    };
+  }
+
+  // paymentStatus === PaymentStatus.PAID
+  if (isExpiredByDate) {
+    return {
+      effectiveStatus: 'EXPIRED',
+      isUsableForAccess: false,
+      daysRemaining: 0,
+      sessionsRemaining,
+      reason: 'La membresía se encuentra vencida por fecha.',
+    };
+  }
+
+  if (isExhaustedBySessions) {
+    return {
+      effectiveStatus: 'EXHAUSTED',
+      isUsableForAccess: false,
+      daysRemaining,
+      sessionsRemaining: 0,
+      reason: 'El bono de sesiones ya fue agotado.',
+    };
+  }
+
+  if (daysRemaining <= EXPIRING_SOON_DAYS) {
+    return {
+      effectiveStatus: 'EXPIRING_SOON',
+      isUsableForAccess: true,
+      daysRemaining,
+      sessionsRemaining,
+      reason: `Membresía activa, vence en ${daysRemaining} ${daysRemaining === 1 ? 'día' : 'días'}.`,
+    };
+  }
+
+  return {
+    effectiveStatus: 'ACTIVE',
+    isUsableForAccess: true,
+    daysRemaining,
+    sessionsRemaining,
+    reason: 'Membresía activa y al día.',
+  };
+}
+</file>
+
+<file path="src/user-memberships/payments-webhook.controller.ts">
+import { Controller, Post, Body, HttpCode, UnauthorizedException } from '@nestjs/common';
+import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import { UserMembershipsService } from './user-memberships.service.js';
+
+@ApiTags('payments')
+@Controller('payments')
+export class PaymentsWebhookController {
+  constructor(private readonly userMembershipsService: UserMembershipsService) {}
+
+  @Post('webhook')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Webhook de eventos de Wompi (verifica checksum con WOMPI_EVENTS_SECRET)' })
+  async handleWebhook(@Body() body: any) {
+    if (!this.userMembershipsService.verifyWompiEventSignature(body)) {
+      throw new UnauthorizedException('Firma del evento inválida');
+    }
+    return this.userMembershipsService.handleWompiWebhook(body);
+  }
+}
+</file>
+
 <file path="src/user-memberships/user-memberships.controller.ts">
-import { Controller, Post, Body, Req, UnauthorizedException } from '@nestjs/common';
+import { Controller, Post, Body, Req, Get, Param, UseGuards, Query } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { UserMembershipsService } from './user-memberships.service.js';
 import { CreateUserMembershipDto } from './dtos/create-user-membership.dto.js';
-import { JwtService } from '@nestjs/jwt'; // <--- Usar el servicio oficial de NestJS
+import { JwtService } from '@nestjs/jwt';
+import { UnauthorizedException } from '@nestjs/common';
+import { Roles } from '../auth/decorators/roles.decorator.js';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
+import { RolesGuard } from '../auth/guards/roles.guard.js';
 
 @ApiTags('User Memberships & Payments (Membresías y Pagos)')
 @Controller('user-memberships')
 export class UserMembershipsController {
   constructor(
     private readonly userMembershipsService: UserMembershipsService,
-    private readonly jwtService: JwtService, // <--- Inyectarlo aquí
+    private readonly jwtService: JwtService,
   ) {}
 
   @Post('checkout')
@@ -1728,43 +3708,105 @@ export class UserMembershipsController {
   })
   async createCheckout(@Body() dto: CreateUserMembershipDto, @Req() req: any) {
     let authUserId: string | undefined = undefined;
+    let isStaff = false;
 
+    // Intentamos extraer el usuario del token si viene en los Headers (Flujo 2)
     const authHeader = req.headers['authorization'];
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.split(' ')[1];
       try {
-        // Valida usando la configuración global del JwtService de tu app
         const payload = this.jwtService.verify(token);
-        
-        // Extrae el ID del usuario según como lo guardes en el login (sub, id o userId)
         authUserId = payload.sub || payload.id || payload.user_id;
+        const roles: string[] = Array.isArray(payload.roles) ? payload.roles : [];
+        isStaff = roles.some((r) => ['Admin', 'SuperAdmin'].includes(r));
       } catch (error) {
-        throw new UnauthorizedException('Token inválido o expirado');
+        // Si el token es inválido o expiró, lo ignoramos para permitir que pase por cédula (Flujo 1 o 3)
       }
     }
 
-    return await this.userMembershipsService.createCheckoutOrManual(dto, authUserId ? String(authUserId) : undefined);
+    return await this.userMembershipsService.createCheckoutOrManual(
+      dto, 
+      authUserId ? String(authUserId) : undefined,
+      isStaff,
+    );
   }
 
-  @Post('webhook/wompi')
-  @ApiOperation({ summary: 'Endpoint receptor de eventos (Webhooks) de Wompi Sandbox' })
-  async wompiWebhook(@Body() eventData: any) {
-    return await this.userMembershipsService.handleWompiWebhook(eventData);
+  @Post('confirm/:transactionId')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Confirma un pago consultando la transacción en Wompi (respaldo del webhook)' })
+  async confirm(@Param('transactionId') transactionId: string, @Req() req: any) {
+    const authUserId = this.extractAuthUserId(req);
+    if (!authUserId) throw new UnauthorizedException('Debe iniciar sesión');
+    return await this.userMembershipsService.confirmTransaction(transactionId, authUserId);
   }
+
+  @Get('status/:reference')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Estado de pago de una referencia de Wompi del usuario autenticado' })
+  async getStatus(@Param('reference') reference: string, @Req() req: any) {
+    const authUserId = this.extractAuthUserId(req);
+    if (!authUserId) throw new UnauthorizedException('Debe iniciar sesión');
+    return await this.userMembershipsService.getStatusByReference(reference, authUserId);
+  }
+
+  @Get('me')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Obtiene la membresía activa del usuario autenticado' })
+  async getMyMembership(@Req() req: any) {
+    const authUserId = this.extractAuthUserId(req);
+    if (!authUserId) throw new UnauthorizedException('Debe iniciar sesión');
+    return await this.userMembershipsService.getMyMembership(authUserId);
+  }
+
+  @Get('me/history')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Obtiene el historial de membresías del usuario autenticado' })
+  async getMyMembershipHistory(@Req() req: any) {
+    const authUserId = this.extractAuthUserId(req);
+    if (!authUserId) throw new UnauthorizedException('Debe iniciar sesión');
+    return await this.userMembershipsService.getMyMembershipHistory(authUserId);
+  }
+
+  private extractAuthUserId(req: any): string | undefined {
+    const authHeader = req.headers['authorization'];
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.split(' ')[1];
+      try {
+        const payload = this.jwtService.verify(token);
+        return String(payload.sub || payload.id || payload.user_id);
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  @Get('admin')
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles('Admin', 'SuperAdmin')
+@ApiOperation({ summary: 'Listar membresías con estado efectivo y filtros para recepción/admin' })
+async getAdminMemberships(
+  @Query('filter') filter?: 'all' | 'active' | 'expiring' | 'expired' | 'exhausted' | 'pending',
+  @Query('search') search?: string,
+) {
+  return await this.userMembershipsService.findAllForAdmin(filter, search);
+}
 }
 </file>
 
 <file path="src/user-memberships/user-memberships.module.ts">
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { JwtModule } from '@nestjs/jwt'; // <--- 1. Importar JwtModule
 import { UserMembershipsController } from './user-memberships.controller.js';
+import { PaymentsWebhookController } from './payments-webhook.controller.js';
 import { UserMembershipsService } from './user-memberships.service.js';
 import { UserMembershipEntity } from './entities/user-membership.entity.js';
 import { MembershipPlanEntity } from '../membership-plans/entities/membership-plan.entity.js';
 import { PersonEntity } from '../people/entities/person.entity.js';
 import { UserEntity } from '../users/entities/user.entity.js';
 import { UserRoleEntity } from '../roles/entities/user-role.entity.js';
+import { AuthModule } from '../auth/auth.module.js';
+import { PaymentsAuditModule } from '../payments-audit/payments-audit.module.js';
 
 @Module({
   imports: [
@@ -1775,13 +3817,10 @@ import { UserRoleEntity } from '../roles/entities/user-role.entity.js';
       UserEntity,
       UserRoleEntity,
     ]),
-    // <--- 2. Añadir JwtModule configurado para que el controlador pueda usarlo
-    JwtModule.register({
-      secret: process.env.JWT_SECRET || 'secret',
-      signOptions: { expiresIn: '1d' },
-    }),
+    AuthModule,
+    PaymentsAuditModule,
   ],
-  controllers: [UserMembershipsController],
+  controllers: [UserMembershipsController, PaymentsWebhookController],
   providers: [UserMembershipsService],
   exports: [UserMembershipsService],
 })
@@ -1789,20 +3828,31 @@ export class UserMembershipsModule {}
 </file>
 
 <file path="src/user-memberships/user-memberships.service.ts">
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+  InternalServerErrorException,
+  Logger,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import * as crypto from 'crypto';
+import * as bcrypt from 'bcrypt';
 import { UserMembershipEntity, PaymentStatus } from './entities/user-membership.entity.js';
 import { MembershipPlanEntity } from '../membership-plans/entities/membership-plan.entity.js';
 import { PersonEntity } from '../people/entities/person.entity.js';
 import { UserEntity } from '../users/entities/user.entity.js';
 import { UserRoleEntity } from '../roles/entities/user-role.entity.js';
 import { CreateUserMembershipDto } from './dtos/create-user-membership.dto.js';
-import * as crypto from 'crypto';
-import * as bcrypt from 'bcrypt';
+import { PaymentsAuditService } from '../payments-audit/payments-audit.service.js';
+import { evaluateMembership } from './membership-status.helper.js';
 
 @Injectable()
 export class UserMembershipsService {
+  private readonly logger = new Logger(UserMembershipsService.name);
+
   constructor(
     @InjectRepository(UserMembershipEntity)
     private readonly userMembershipRepository: Repository<UserMembershipEntity>,
@@ -1814,10 +3864,14 @@ export class UserMembershipsService {
     private readonly userRepository: Repository<UserEntity>,
     @InjectRepository(UserRoleEntity)
     private readonly userRoleRepository: Repository<UserRoleEntity>,
+    private readonly paymentsAuditService: PaymentsAuditService,
   ) {}
 
-  async createCheckoutOrManual(dto: CreateUserMembershipDto, authUserId?: string) {
-    // 1. Validar plan
+  async createCheckoutOrManual(
+    dto: CreateUserMembershipDto,
+    authUserId?: string,
+    isStaff = false,
+  ) {
     const plan = await this.planRepository.findOne({ where: { id: dto.membershipPlanId } });
     if (!plan || !plan.isActive) {
       throw new NotFoundException('El plan de membresía seleccionado no existe o no está activo');
@@ -1825,102 +3879,60 @@ export class UserMembershipsService {
 
     let person: PersonEntity | null = null;
 
-    // --- FLUJO 2: Usuario ya autenticado en la web ---
-    if (authUserId) {
+    if (dto.paymentType === 'manual') {
+      if (!isStaff) {
+        throw new ForbiddenException('Solo el personal autorizado puede registrar pagos manuales');
+      }
+      if (!dto.documentNumber) {
+        throw new BadRequestException(
+          'Para pagos manuales en recepción es obligatorio proporcionar la cédula del cliente',
+        );
+      }
+      person = await this.findOrCreatePersonForClient(dto);
+    } else if (authUserId) {
       const user = await this.userRepository.findOne({ where: { id: Number(authUserId) } });
       if (!user) throw new NotFoundException('Usuario autenticado no encontrado');
 
       person = await this.personRepository.findOne({ where: { user_id: user.id } });
       if (!person) {
-        throw new NotFoundException('No se encontró el perfil de persona asociado al usuario');
+        throw new NotFoundException('No se encontró el perfil de persona asociado al usuario logueado');
       }
-    } 
-    // --- FLUJO 1 y 3: Búsqueda o Creación por Cédula / Documento ---
-    else if (dto.documentNumber) {
-      person = await this.personRepository.findOne({ where: { documentNumber: dto.documentNumber } });
-
-      let savedUser: UserEntity | undefined = undefined;
-
-      if (!person) {
-        // Si no existe la persona, la creamos de cero
-        if (!dto.firstName || !dto.firstLastName) {
-          throw new BadRequestException('La cédula no está registrada. Debe proporcionar nombre y apellido.');
-        }
-
-        // Si trae correo, le creamos cuenta web usando la cédula como contraseña provisional
-        if (dto.email) {
-          const existingEmail = await this.userRepository.findOne({ where: { email: dto.email } });
-          if (existingEmail) throw new BadRequestException('El correo electrónico ya está registrado por otro usuario');
-
-          const provisionalPassword = dto.documentNumber; 
-          const hashedPassword = await bcrypt.hash(provisionalPassword, 10);
-
-          const newUser = this.userRepository.create({
-            email: dto.email,
-            password_hash: hashedPassword,
-            role_id: 3, // Rol Atleta
-          });
-          savedUser = await this.userRepository.save(newUser);
-
-          const newUserRole = this.userRoleRepository.create({
-            user_id: savedUser.id,
-            role_id: 3,
-          });
-          await this.userRoleRepository.save(newUserRole);
-        }
-
-        // Creamos el registro en la tabla people
-        person = this.personRepository.create({
-          documentNumber: dto.documentNumber,
-          firstName: dto.firstName,
-          firstLastName: dto.firstLastName,
-          cellphone: dto.cellphone,
-          isStudentDiscount: dto.isStudentDiscount ?? false,
-          user_id: savedUser ? savedUser.id : undefined,
-        });
-        person = await this.personRepository.save(person);
-      } else {
-        // Si la persona ya existía en recepción pero ahora trae correo y no tenía user_id asociado
-        if (dto.email && !person.user_id) {
-          const existingEmail = await this.userRepository.findOne({ where: { email: dto.email } });
-          if (existingEmail) throw new BadRequestException('El correo electrónico ya está registrado por otro usuario');
-
-          const provisionalPassword = dto.documentNumber;
-          const hashedPassword = await bcrypt.hash(provisionalPassword, 10);
-
-          const newUser = this.userRepository.create({
-            email: dto.email,
-            password_hash: hashedPassword,
-            role_id: 3,
-          });
-          savedUser = await this.userRepository.save(newUser);
-
-          const newUserRole = this.userRoleRepository.create({
-            user_id: savedUser.id,
-            role_id: 3,
-          });
-          await this.userRoleRepository.save(newUserRole);
-
-          // Actualizamos la persona para vincular su nuevo user_id
-          person.user_id = savedUser.id;
-          if (dto.cellphone) person.cellphone = dto.cellphone;
-          await this.personRepository.save(person);
-        }
-      }
+    } else if (dto.documentNumber) {
+      person = await this.findOrCreatePersonForClient(dto);
     } else {
-      throw new BadRequestException('Debe iniciar sesión o proporcionar un número de documento (cédula)');
+      throw new BadRequestException(
+        'Debe iniciar sesión o proporcionar un número de documento (cédula)',
+      );
     }
 
-    // 2. Calcular fechas de vigencia
+    const activeMembership = await this.userMembershipRepository.findOne({
+      where: {
+        person: { id: person.id },
+        paymentStatus: PaymentStatus.PAID,
+      },
+      order: { endDate: 'DESC' },
+      relations: { membershipPlan: true },
+    });
+
+    if (activeMembership) {
+      const currentEval = evaluateMembership(activeMembership);
+      if (
+        currentEval.isUsableForAccess &&
+        Number(plan.price) <= Number(activeMembership.membershipPlan?.price ?? 0)
+      ) {
+        throw new BadRequestException(
+          'No puedes comprar un plan inferior o igual al que ya tienes activo',
+        );
+      }
+    }
+
     const startDate = new Date();
     const endDate = new Date();
     endDate.setDate(startDate.getDate() + plan.durationDays);
 
-    // 3. Definir estado inicial del pago según el flujo
-    const isManual = dto.paymentType === 'manual'; // Pago en recepción (Efectivo / Nequi directo)
+    const isManual = dto.paymentType === 'manual';
     const initialStatus = isManual ? PaymentStatus.PAID : PaymentStatus.PENDING;
 
-    // 4. Crear el registro de la membresía
     const userMembership = this.userMembershipRepository.create({
       person,
       membershipPlan: plan,
@@ -1933,23 +3945,33 @@ export class UserMembershipsService {
 
     await this.userMembershipRepository.save(userMembership);
 
-    // Si es pago manual en recepción, termina aquí con éxito inmediato
     if (isManual) {
       return {
-        message: 'Membresía registrada y pagada exitosamente en recepción',
+        message: 'Membresía registrada y pagada exitosamente en recepción por el administrador',
         membershipId: userMembership.id,
         paymentStatus: PaymentStatus.PAID,
       };
     }
 
-    // --- FLUJO 2 y 3 (Wompi Online): Generar firma de integridad Sandbox ---
-    const amountInCents = Number(plan.price) * 100;
+    const amountInCents = Math.round(parseFloat(String(plan.price)) * 100);
     const currency = 'COP';
     const reference = `ATLETA-GYM-${userMembership.id}`;
-    
-    const integritySecret = process.env.WOMPI_INTEGRITY_SECRET || 'test_integrity_secret';
+
+    const integritySecret = process.env.WOMPI_INTEGRITY_SECRET;
+    if (!integritySecret || !process.env.WOMPI_PUBLIC_KEY) {
+      throw new InternalServerErrorException('Wompi no está configurado en el servidor');
+    }
+
     const concatenated = `${reference}${amountInCents}${currency}${integritySecret}`;
     const signature = crypto.createHash('sha256').update(concatenated).digest('hex');
+
+    await this.paymentsAuditService.createTransaction({
+      membershipId: userMembership.id,
+      reference,
+      amountInCents,
+      currency,
+      status: 'PENDING',
+    });
 
     return {
       message: 'Intención de compra generada exitosamente para Wompi',
@@ -1959,34 +3981,268 @@ export class UserMembershipsService {
         amountInCents,
         reference,
         signature,
-        redirectUrl: `${process.env.FRONTEND_URL}/payments/success`,
+        redirectUrl: `${process.env.FRONTEND_URL || 'http://localhost:5173'}/payments/success`,
       },
       membershipId: userMembership.id,
     };
   }
 
-  // Webhook para sincronizar transacciones aprobadas/rechazadas desde Wompi
-  async handleWompiWebhook(eventData: any) {
-    const event = eventData.event;
-    if (event === 'transaction.updated') {
-      const transaction = eventData.data.transaction;
-      const reference = transaction.reference;
-      const status = transaction.status;
+  async getMyMembership(authUserId: string) {
+    const user = await this.userRepository.findOne({ where: { id: Number(authUserId) } });
+    if (!user) throw new NotFoundException('Usuario no encontrado');
 
-      const membershipId = reference.replace('ATLETA-GYM-', '');
-      const userMembership = await this.userMembershipRepository.findOne({ where: { id: membershipId } });
+    const person = await this.personRepository.findOne({ where: { user_id: user.id } });
+    if (!person) throw new NotFoundException('Perfil de persona no encontrado');
 
-      if (!userMembership) return { received: true };
+    const membership = await this.userMembershipRepository.findOne({
+      where: { person: { id: person.id } },
+      relations: { membershipPlan: true },
+      order: { createdAt: 'DESC' },
+    });
 
-      if (status === 'APPROVED') {
-        userMembership.paymentStatus = PaymentStatus.PAID;
-        await this.userMembershipRepository.save(userMembership);
-      } else if (status === 'DECLINED' || status === 'ERROR') {
-        userMembership.paymentStatus = PaymentStatus.REJECTED;
-        await this.userMembershipRepository.save(userMembership);
+    if (!membership) throw new NotFoundException('No tienes membresías registradas');
+    return {
+      ...membership,
+      evaluation: evaluateMembership(membership),
+    };
+  }
+
+  async getMyMembershipHistory(authUserId: string) {
+    const user = await this.userRepository.findOne({ where: { id: Number(authUserId) } });
+    if (!user) throw new NotFoundException('Usuario no encontrado');
+
+    const person = await this.personRepository.findOne({ where: { user_id: user.id } });
+    if (!person) throw new NotFoundException('Perfil de persona no encontrado');
+
+    return await this.userMembershipRepository.find({
+      where: { person: { id: person.id } },
+      relations: { membershipPlan: true },
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  private async findOrCreatePersonForClient(dto: CreateUserMembershipDto): Promise<PersonEntity> {
+    const cleanDocument = (dto.documentNumber ?? '').replace(/\D/g, '').trim();
+    let person = await this.personRepository.findOne({ where: { documentNumber: cleanDocument } });
+
+    if (!person) {
+      if (!dto.firstName || !dto.firstLastName) {
+        throw new BadRequestException(
+          'La cédula no está registrada en el sistema. Debe proporcionar nombre y apellido.',
+        );
       }
+
+      let savedUser: UserEntity | undefined = undefined;
+
+      if (dto.email) {
+        const existingEmail = await this.userRepository.findOne({ where: { email: dto.email } });
+        if (existingEmail) {
+          throw new BadRequestException('El correo electrónico ya está registrado por otro usuario');
+        }
+
+        const hashedPassword = await bcrypt.hash(cleanDocument, 10);
+        const newUser = this.userRepository.create({
+          email: dto.email,
+          password_hash: hashedPassword,
+          role_id: 3,
+        });
+        savedUser = await this.userRepository.save(newUser);
+
+        const newUserRole = this.userRoleRepository.create({
+          user_id: savedUser.id,
+          role_id: 3,
+        });
+        await this.userRoleRepository.save(newUserRole);
+      }
+
+      person = this.personRepository.create({
+        documentNumber: cleanDocument,
+        firstName: dto.firstName,
+        firstLastName: dto.firstLastName,
+        cellphone: dto.cellphone,
+        isStudentDiscount: dto.isStudentDiscount ?? false,
+        user_id: savedUser ? savedUser.id : undefined,
+      });
+      person = await this.personRepository.save(person);
+    } else if (dto.email && !person.user_id) {
+      const existingEmail = await this.userRepository.findOne({ where: { email: dto.email } });
+      if (existingEmail) {
+        throw new BadRequestException('El correo electrónico ya está registrado por otro usuario');
+      }
+
+      const hashedPassword = await bcrypt.hash(cleanDocument, 10);
+      const newUser = this.userRepository.create({
+        email: dto.email,
+        password_hash: hashedPassword,
+        role_id: 3,
+      });
+      const savedUser = await this.userRepository.save(newUser);
+
+      const newUserRole = this.userRoleRepository.create({
+        user_id: savedUser.id,
+        role_id: 3,
+      });
+      await this.userRoleRepository.save(newUserRole);
+
+      person.user_id = savedUser.id;
+      if (dto.cellphone) person.cellphone = dto.cellphone;
+      if (typeof dto.isStudentDiscount === 'boolean') {
+        person.isStudentDiscount = dto.isStudentDiscount;
+      }
+      person = await this.personRepository.save(person);
     }
+
+    return person;
+  }
+
+  async handleWompiWebhook(eventData: any) {
+    if (eventData?.event !== 'transaction.updated') return { received: true };
+
+    const transaction = eventData.data?.transaction;
+    const reference: string | undefined = transaction?.reference;
+    const status: string | undefined = transaction?.status;
+    if (!reference?.startsWith('ATLETA-GYM-') || !status) return { received: true };
+
+    const membershipId = reference.replace('ATLETA-GYM-', '');
+    const userMembership = await this.userMembershipRepository.findOne({
+      where: { id: membershipId },
+      relations: { membershipPlan: true },
+    });
+    if (!userMembership) return { received: true };
+
+    if (userMembership.paymentStatus === PaymentStatus.PAID) return { received: true };
+
+    if (status === 'APPROVED') {
+      const expectedCents = Math.round(parseFloat(String(userMembership.amountPaid)) * 100);
+      if (transaction.amount_in_cents !== expectedCents || transaction.currency !== 'COP') {
+        this.logger.error(
+          `Monto/moneda no coinciden para ${reference}: ${transaction.amount_in_cents} ${transaction.currency}`,
+        );
+        return { received: true };
+      }
+
+      const startDate = new Date();
+      const endDate = new Date();
+      endDate.setDate(startDate.getDate() + (userMembership.membershipPlan?.durationDays ?? 0));
+      userMembership.startDate = startDate;
+      userMembership.endDate = endDate;
+      userMembership.paymentStatus = PaymentStatus.PAID;
+      await this.userMembershipRepository.save(userMembership);
+    } else if (status === 'DECLINED' || status === 'ERROR' || status === 'VOIDED') {
+      userMembership.paymentStatus = PaymentStatus.REJECTED;
+      await this.userMembershipRepository.save(userMembership);
+    }
+
+    await this.paymentsAuditService.updateTransactionStatusByReference(reference, status, eventData);
     return { received: true };
+  }
+
+  verifyWompiEventSignature(eventData: any): boolean {
+    const secret = process.env.WOMPI_EVENTS_SECRET;
+    if (!secret) {
+      this.logger.error('WOMPI_EVENTS_SECRET no configurado; se rechaza el evento');
+      return false;
+    }
+    const properties: string[] | undefined = eventData?.signature?.properties;
+    const checksum: string | undefined = eventData?.signature?.checksum;
+    if (!Array.isArray(properties) || !checksum || eventData?.timestamp === undefined) return false;
+
+    let concatenated = '';
+    for (const prop of properties) {
+      const value = prop.split('.').reduce((acc: any, key) => acc?.[key], eventData?.data);
+      if (value === undefined || value === null) return false;
+      concatenated += String(value);
+    }
+    concatenated += String(eventData.timestamp) + secret;
+
+    const expected = Buffer.from(crypto.createHash('sha256').update(concatenated).digest('hex'));
+    const received = Buffer.from(String(checksum).toLowerCase());
+    return expected.length === received.length && crypto.timingSafeEqual(expected, received);
+  }
+
+  async confirmTransaction(transactionId: string, authUserId: string) {
+    const base = (process.env.WOMPI_PUBLIC_KEY ?? '').startsWith('pub_test_')
+      ? 'https://sandbox.wompi.co/v1'
+      : 'https://production.wompi.co/v1';
+
+    const res = await fetch(`${base}/transactions/${encodeURIComponent(transactionId)}`);
+    if (!res.ok) throw new NotFoundException('Transacción no encontrada en Wompi');
+
+    const transaction = (await res.json())?.data;
+    const reference: string | undefined = transaction?.reference;
+    if (!reference) throw new NotFoundException('Transacción sin referencia');
+
+    await this.getStatusByReference(reference, authUserId);
+    await this.handleWompiWebhook({ event: 'transaction.updated', data: { transaction } });
+    return this.getStatusByReference(reference, authUserId);
+  }
+
+  async getStatusByReference(reference: string, authUserId: string) {
+    if (!reference.startsWith('ATLETA-GYM-')) throw new NotFoundException('Referencia no válida');
+
+    const membership = await this.userMembershipRepository.findOne({
+      where: { id: reference.replace('ATLETA-GYM-', '') },
+      relations: { person: true },
+    });
+    if (!membership) throw new NotFoundException('Transacción no encontrada');
+
+    if (String(membership.person?.user_id) !== String(authUserId)) {
+      throw new ForbiddenException('No tienes acceso a esta transacción');
+    }
+
+    return {
+      reference,
+      paymentStatus: membership.paymentStatus,
+      endDate: membership.endDate,
+    };
+  }
+
+  async findAllForAdmin(
+    filter?: 'all' | 'active' | 'expiring' | 'expired' | 'exhausted' | 'pending',
+    search?: string,
+  ) {
+    const memberships = await this.userMembershipRepository.find({
+      relations: { person: true, membershipPlan: true },
+      order: { createdAt: 'DESC' },
+    });
+
+    const now = new Date();
+    const term = (search ?? '').trim().toLowerCase();
+
+    return memberships
+      .map((m) => ({
+        ...m,
+        evaluation: evaluateMembership(m, now),
+      }))
+      .filter((item) => {
+        if (term) {
+          const fullName =
+            `${item.person?.firstName ?? ''} ${item.person?.firstLastName ?? ''}`.toLowerCase();
+          const doc = (item.person?.documentNumber ?? '').toLowerCase();
+          const planName = (item.membershipPlan?.name ?? '').toLowerCase();
+          if (!fullName.includes(term) && !doc.includes(term) && !planName.includes(term)) {
+            return false;
+          }
+        }
+
+        switch (filter) {
+          case 'active':
+            return (
+              item.evaluation.effectiveStatus === 'ACTIVE' ||
+              item.evaluation.effectiveStatus === 'EXPIRING_SOON'
+            );
+          case 'expiring':
+            return item.evaluation.effectiveStatus === 'EXPIRING_SOON';
+          case 'expired':
+            return item.evaluation.effectiveStatus === 'EXPIRED';
+          case 'exhausted':
+            return item.evaluation.effectiveStatus === 'EXHAUSTED';
+          case 'pending':
+            return item.evaluation.effectiveStatus === 'PENDING_PAYMENT';
+          default:
+            return true;
+        }
+      });
   }
 }
 </file>
@@ -2120,14 +4376,14 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { UsersController } from './users.controller.js';
 import { UserEntity } from './entities/user.entity.js';
+import { UserRoleEntity } from '../roles/entities/user-role.entity.js';
 import { UsersService } from './users.service.js';
 
-
 @Module({
-  imports: [TypeOrmModule.forFeature([UserEntity])],
+  imports: [TypeOrmModule.forFeature([UserEntity, UserRoleEntity])],
   controllers: [UsersController],
   providers: [UsersService],
-  exports: [UsersService], 
+  exports: [UsersService],
 })
 export class UsersModule {}
 </file>
@@ -2136,36 +4392,48 @@ export class UsersModule {}
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import * as bcrypt from 'bcrypt';
 import { UserEntity } from './entities/user.entity.js';
+import { UserRoleEntity } from '../roles/entities/user-role.entity.js';
 import { CreateUserDto } from './dto/create-user.dto.js';
 import { UpdateUserDto } from './dto/update-user.dto.js';
-
 
 @Injectable()
 export class UsersService {
   constructor(
     @InjectRepository(UserEntity)
     private readonly userRepository: Repository<UserEntity>,
+    @InjectRepository(UserRoleEntity)
+    private readonly userRoleRepository: Repository<UserRoleEntity>,
   ) {}
 
   async create(createUserDto: CreateUserDto): Promise<string> {
-    const existingUser = await this.userRepository.findOne({ 
-      where: { email: createUserDto.email } 
+    const existingUser = await this.userRepository.findOne({
+      where: { email: createUserDto.email },
     });
-    
+
     if (existingUser) {
       throw new BadRequestException('El correo electrónico ya está registrado');
     }
 
-    const newUser = this.userRepository.create(createUserDto);
-    await this.userRepository.save(newUser);
-    
+    const newUser = this.userRepository.create({
+      ...createUserDto,
+      password_hash: await bcrypt.hash(createUserDto.password_hash, 10),
+    });
+    const savedUser = await this.userRepository.save(newUser);
+
+    const newUserRole = this.userRoleRepository.create({
+      user_id: savedUser.id,
+      role_id: savedUser.role_id,
+    });
+    await this.userRoleRepository.save(newUserRole);
+
     return 'Usuario creado correctamente';
   }
 
   async findAll() {
     const users = await this.userRepository.find();
-    return users.map(user => ({
+    return users.map((user) => ({
       id: user.id,
       role_id: user.role_id,
       email: user.email,
@@ -2176,7 +4444,7 @@ export class UsersService {
 
   async findOne(id: number) {
     const user = await this.userRepository.findOne({ where: { id } });
-    
+
     if (!user) {
       throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
     }
@@ -2192,26 +4460,42 @@ export class UsersService {
 
   async update(id: number, updateUserDto: UpdateUserDto): Promise<string> {
     const user = await this.userRepository.findOne({ where: { id } });
-    
+
     if (!user) {
       throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
     }
 
-    Object.assign(user, updateUserDto);
+    const { password_hash, ...rest } = updateUserDto;
+    Object.assign(user, rest);
+
+    if (password_hash) {
+      user.password_hash = await bcrypt.hash(password_hash, 10);
+    }
+
     await this.userRepository.save(user);
+
+    if (updateUserDto.role_id !== undefined) {
+      await this.userRoleRepository.delete({ user_id: user.id });
+      await this.userRoleRepository.save(
+        this.userRoleRepository.create({
+          user_id: user.id,
+          role_id: user.role_id,
+        }),
+      );
+    }
 
     return 'Usuario actualizado correctamente';
   }
 
   async remove(id: number): Promise<string> {
     const user = await this.userRepository.findOne({ where: { id } });
-    
+
     if (!user) {
       throw new NotFoundException(`El usuario con ID ${id} que intentas eliminar no existe`);
     }
 
     await this.userRepository.remove(user);
-    
+
     return 'Usuario eliminado correctamente';
   }
 }
@@ -2261,6 +4545,7 @@ export class AppController {
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { MongooseModule } from '@nestjs/mongoose';
 import { DB_DATABASE, DB_HOST, DB_PASSWORD, DB_PORT, DB_USER } from './config/constants.js';
 import { UsersModule } from './users/users.module.js';
 import { RolesModule } from './roles/roles.module.js';
@@ -2268,12 +4553,23 @@ import { PeopleModule } from './people/people.module.js';
 import { AuthModule } from './auth/auth.module.js';
 import { MembershipPlansModule } from './membership-plans/membership-plans.module.js';
 import { UserMembershipsModule } from './user-memberships/user-memberships.module.js';
+import { DatabaseSeeder } from './database/database.seeder.js';
+import { I18nModule } from './i18n/i18n.module.js';
+import { AccessModule } from './access/app.module.js';
 
 @Module({
   imports: [
     ConfigModule.forRoot({
       envFilePath: '.env',
       isGlobal: true,
+    }),
+    MongooseModule.forRootAsync({
+      imports: [ConfigModule],
+      useFactory: (configService: ConfigService) => ({
+        uri: configService.get<string>('MONGODB_URI') || 'mongodb://localhost:27017/atleta-gym-db',
+        lazyConnection: true,
+      }),
+      inject: [ConfigService],
     }),
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
@@ -2296,9 +4592,11 @@ import { UserMembershipsModule } from './user-memberships/user-memberships.modul
     AuthModule,
     MembershipPlansModule,
     UserMembershipsModule,
+    I18nModule,
+    AccessModule,
   ],
   controllers: [],
-  providers: [],
+  providers: [DatabaseSeeder],
 })
 export class AppModule {}
 </file>
@@ -2384,6 +4682,14 @@ describe('AppController (e2e)', () => {
     await app.close();
   });
 });
+</file>
+
+<file path=".env.example">
+# Wompi (sandbox: pub_test_ / test_*)
+WOMPI_PUBLIC_KEY=
+WOMPI_INTEGRITY_SECRET=
+WOMPI_EVENTS_SECRET=
+FRONTEND_URL=http://localhost:5173
 </file>
 
 <file path=".gitignore">
@@ -2508,19 +4814,23 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
     "@nestjs/config": "^12.0.1",
     "@nestjs/core": "^12.0.1",
     "@nestjs/jwt": "^12.0.3",
+    "@nestjs/mongoose": "^12.0.0",
     "@nestjs/observe": "^0.3.0",
     "@nestjs/passport": "^12.0.0",
     "@nestjs/platform-express": "^12.0.1",
     "@nestjs/swagger": "^12.0.2",
     "@nestjs/typeorm": "^12.0.2",
+    "@types/qrcode": "^1.5.6",
     "bcrypt": "^6.0.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
     "handlebars": "^4.7.10",
+    "mongoose": "^9.11.3",
     "mysql2": "^3.24.5",
     "nodemailer": "^10.2.1",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
+    "qrcode": "^1.5.4",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "swagger-ui-express": "^5.0.1",
@@ -2662,13 +4972,31 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 
 ## Stay in touch
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
+- Author - [Kamil MyÅ›liwiec](https://twitter.com/kammysliwiec)
 - Website - [https://nestjs.com](https://nestjs.com/)
 - Twitter - [@nestframework](https://twitter.com/nestframework)
 
 ## License
 
 Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+
+## Atleta x Gym - Backend
+
+### Variables de entorno (.env)
+DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_DATABASE, JWT_SECRET, WOMPI_PUBLIC_KEY, WOMPI_INTEGRITY_SECRET, FRONTEND_URL
+
+### Roles
+- SuperAdmin: gestión global
+- Admin: operación
+- User: consulta/compra de membresía
+
+### Seeding
+Al ejecutar npm start se siembran roles, planes, usuarios demo y membresías si faltan.
+
+### Ejecutar
+
+pm install`n
+pm start`n
 </file>
 
 <file path="tsconfig.build.json">

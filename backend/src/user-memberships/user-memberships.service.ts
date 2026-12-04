@@ -1,15 +1,25 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException, InternalServerErrorException, Logger } from '@nestjs/common';
+
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+  InternalServerErrorException,
+  Logger,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import * as crypto from 'crypto';
+import * as bcrypt from 'bcrypt';
 import { UserMembershipEntity, PaymentStatus } from './entities/user-membership.entity.js';
 import { MembershipPlanEntity } from '../membership-plans/entities/membership-plan.entity.js';
 import { PersonEntity } from '../people/entities/person.entity.js';
 import { UserEntity } from '../users/entities/user.entity.js';
 import { UserRoleEntity } from '../roles/entities/user-role.entity.js';
 import { CreateUserMembershipDto } from './dtos/create-user-membership.dto.js';
-import * as crypto from 'crypto';
-import * as bcrypt from 'bcrypt';
 import { PaymentsAuditService } from '../payments-audit/payments-audit.service.js';
+import { evaluateMembership } from './membership-status.helper.js';
+import { generateUniqueFiveDigitCode } from '../people/helpers/access-code.helper.js';
 
 @Injectable()
 export class UserMembershipsService {
@@ -29,8 +39,11 @@ export class UserMembershipsService {
     private readonly paymentsAuditService: PaymentsAuditService,
   ) {}
 
-  async createCheckoutOrManual(dto: CreateUserMembershipDto, authUserId?: string, isStaff = false) {
-    // 1. Validar plan
+  async createCheckoutOrManual(
+    dto: CreateUserMembershipDto,
+    authUserId?: string,
+    isStaff = false,
+  ) {
     const plan = await this.planRepository.findOne({ where: { id: dto.membershipPlanId } });
     if (!plan || !plan.isActive) {
       throw new NotFoundException('El plan de membresía seleccionado no existe o no está activo');
@@ -38,18 +51,17 @@ export class UserMembershipsService {
 
     let person: PersonEntity | null = null;
 
-    // --- FLUJO 1: Pago manual en recepción (Hecho por el Admin/Recepcionista para un cliente) ---
     if (dto.paymentType === 'manual') {
       if (!isStaff) {
         throw new ForbiddenException('Solo el personal autorizado puede registrar pagos manuales');
       }
       if (!dto.documentNumber) {
-        throw new BadRequestException('Para pagos manuales en recepción es obligatorio proporcionar la cédula del cliente');
+        throw new BadRequestException(
+          'Para pagos manuales en recepción es obligatorio proporcionar la cédula del cliente',
+        );
       }
       person = await this.findOrCreatePersonForClient(dto);
-    } 
-    // --- FLUJO 2: Usuario web autenticado comprando para sí mismo ---
-    else if (authUserId) {
+    } else if (authUserId) {
       const user = await this.userRepository.findOne({ where: { id: Number(authUserId) } });
       if (!user) throw new NotFoundException('Usuario autenticado no encontrado');
 
@@ -57,15 +69,14 @@ export class UserMembershipsService {
       if (!person) {
         throw new NotFoundException('No se encontró el perfil de persona asociado al usuario logueado');
       }
-    } 
-    // --- FLUJO 3: Invitado web (Sin cuenta previa, pagando online por Wompi) ---
-    else if (dto.documentNumber) {
+    } else if (dto.documentNumber) {
       person = await this.findOrCreatePersonForClient(dto);
     } else {
-      throw new BadRequestException('Debe iniciar sesión o proporcionar un número de documento (cédula)');
+      throw new BadRequestException(
+        'Debe iniciar sesión o proporcionar un número de documento (cédula)',
+      );
     }
 
-    // --- VALIDACIÓN DE MEMBRESÍA ACTIVA ---
     const activeMembership = await this.userMembershipRepository.findOne({
       where: {
         person: { id: person.id },
@@ -75,24 +86,25 @@ export class UserMembershipsService {
       relations: { membershipPlan: true },
     });
 
-    if (activeMembership && activeMembership.endDate > new Date()) {
-      if (plan.price <= Number(activeMembership.membershipPlan?.price ?? 0)) {
+    if (activeMembership) {
+      const currentEval = evaluateMembership(activeMembership);
+      if (
+        currentEval.isUsableForAccess &&
+        Number(plan.price) <= Number(activeMembership.membershipPlan?.price ?? 0)
+      ) {
         throw new BadRequestException(
           'No puedes comprar un plan inferior o igual al que ya tienes activo',
         );
       }
     }
 
-    // 2. Calcular fechas de vigencia
     const startDate = new Date();
     const endDate = new Date();
     endDate.setDate(startDate.getDate() + plan.durationDays);
 
-    // 3. Definir estado inicial del pago según el flujo
     const isManual = dto.paymentType === 'manual';
     const initialStatus = isManual ? PaymentStatus.PAID : PaymentStatus.PENDING;
 
-    // 4. Crear el registro de la membresía
     const userMembership = this.userMembershipRepository.create({
       person,
       membershipPlan: plan,
@@ -105,28 +117,27 @@ export class UserMembershipsService {
 
     await this.userMembershipRepository.save(userMembership);
 
-    // Si es pago manual en recepción, termina aquí con éxito inmediato
     if (isManual) {
       return {
         message: 'Membresía registrada y pagada exitosamente en recepción por el administrador',
         membershipId: userMembership.id,
+        accessCode: person.accessCode,
         paymentStatus: PaymentStatus.PAID,
       };
     }
 
-    // --- FLUJO 2 y 3 (Wompi Online): Generar firma de integridad Sandbox ---
-    const amountInCents = Math.round(parseFloat(plan.price.toString()) * 100);
+    const amountInCents = Math.round(parseFloat(String(plan.price)) * 100);
     const currency = 'COP';
     const reference = `ATLETA-GYM-${userMembership.id}`;
-    
+
     const integritySecret = process.env.WOMPI_INTEGRITY_SECRET;
     if (!integritySecret || !process.env.WOMPI_PUBLIC_KEY) {
       throw new InternalServerErrorException('Wompi no está configurado en el servidor');
     }
+
     const concatenated = `${reference}${amountInCents}${currency}${integritySecret}`;
     const signature = crypto.createHash('sha256').update(concatenated).digest('hex');
 
-    // --- REGISTRAR INTENCIÓN DE PAGO EN MONGODB ---
     await this.paymentsAuditService.createTransaction({
       membershipId: userMembership.id,
       reference,
@@ -158,11 +169,15 @@ export class UserMembershipsService {
 
     const membership = await this.userMembershipRepository.findOne({
       where: { person: { id: person.id } },
+      relations: { membershipPlan: true },
       order: { createdAt: 'DESC' },
     });
 
     if (!membership) throw new NotFoundException('No tienes membresías registradas');
-    return membership;
+    return {
+      ...membership,
+      evaluation: evaluateMembership(membership),
+    };
   }
 
   async getMyMembershipHistory(authUserId: string) {
@@ -174,32 +189,35 @@ export class UserMembershipsService {
 
     return await this.userMembershipRepository.find({
       where: { person: { id: person.id } },
+      relations: { membershipPlan: true },
       order: { createdAt: 'DESC' },
     });
   }
 
-  // --- Método auxiliar privado para buscar o crear al cliente por cédula (Flujos 1 y 3) ---
   private async findOrCreatePersonForClient(dto: CreateUserMembershipDto): Promise<PersonEntity> {
-    let person = await this.personRepository.findOne({ where: { documentNumber: dto.documentNumber } });
-    let savedUser: UserEntity | undefined = undefined;
+    const cleanDocument = (dto.documentNumber ?? '').replace(/\D/g, '').trim();
+    let person = await this.personRepository.findOne({ where: { documentNumber: cleanDocument } });
 
     if (!person) {
       if (!dto.firstName || !dto.firstLastName) {
-        throw new BadRequestException('La cédula no está registrada en el sistema. Debe proporcionar nombre y apellido.');
+        throw new BadRequestException(
+          'La cédula no está registrada en el sistema. Debe proporcionar nombre y apellido.',
+        );
       }
 
-      // Si el recepcionista o la web proporcionan correo, le creamos su cuenta web con la cédula como clave
+      let savedUser: UserEntity | undefined = undefined;
+
       if (dto.email) {
         const existingEmail = await this.userRepository.findOne({ where: { email: dto.email } });
-        if (existingEmail) throw new BadRequestException('El correo electrónico ya está registrado por otro usuario');
+        if (existingEmail) {
+          throw new BadRequestException('El correo electrónico ya está registrado por otro usuario');
+        }
 
-        const provisionalPassword = dto.documentNumber!; 
-        const hashedPassword = await bcrypt.hash(provisionalPassword, 10);
-
+        const hashedPassword = await bcrypt.hash(cleanDocument, 10);
         const newUser = this.userRepository.create({
           email: dto.email,
           password_hash: hashedPassword,
-          role_id: 3, // Rol Atleta
+          role_id: 3,
         });
         savedUser = await this.userRepository.save(newUser);
 
@@ -210,8 +228,11 @@ export class UserMembershipsService {
         await this.userRoleRepository.save(newUserRole);
       }
 
+      const accessCode = await generateUniqueFiveDigitCode(this.personRepository);
+
       person = this.personRepository.create({
-        documentNumber: dto.documentNumber,
+        documentNumber: cleanDocument,
+        accessCode,
         firstName: dto.firstName,
         firstLastName: dto.firstLastName,
         cellphone: dto.cellphone,
@@ -219,38 +240,40 @@ export class UserMembershipsService {
         user_id: savedUser ? savedUser.id : undefined,
       });
       person = await this.personRepository.save(person);
-    } else {
-      // Si el cliente ya existía en recepción pero ahora el admin le añade un correo y no tenía cuenta web
-      if (dto.email && !person.user_id) {
-        const existingEmail = await this.userRepository.findOne({ where: { email: dto.email } });
-        if (existingEmail) throw new BadRequestException('El correo electrónico ya está registrado por otro usuario');
-
-        const provisionalPassword = dto.documentNumber!;
-        const hashedPassword = await bcrypt.hash(provisionalPassword, 10);
-
-        const newUser = this.userRepository.create({
-          email: dto.email,
-          password_hash: hashedPassword,
-          role_id: 3,
-        });
-        savedUser = await this.userRepository.save(newUser);
-
-        const newUserRole = this.userRoleRepository.create({
-          user_id: savedUser.id,
-          role_id: 3,
-        });
-        await this.userRoleRepository.save(newUserRole);
-
-        person.user_id = savedUser.id;
-        if (dto.cellphone) person.cellphone = dto.cellphone;
-        await this.personRepository.save(person);
+    } else if (dto.email && !person.user_id) {
+      const existingEmail = await this.userRepository.findOne({ where: { email: dto.email } });
+      if (existingEmail) {
+        throw new BadRequestException('El correo electrónico ya está registrado por otro usuario');
       }
+
+      const hashedPassword = await bcrypt.hash(cleanDocument, 10);
+      const newUser = this.userRepository.create({
+        email: dto.email,
+        password_hash: hashedPassword,
+        role_id: 3,
+      });
+      const savedUser = await this.userRepository.save(newUser);
+
+      const newUserRole = this.userRoleRepository.create({
+        user_id: savedUser.id,
+        role_id: 3,
+      });
+      await this.userRoleRepository.save(newUserRole);
+
+      person.user_id = savedUser.id;
+      if (dto.cellphone) person.cellphone = dto.cellphone;
+      if (typeof dto.isStudentDiscount === 'boolean') {
+        person.isStudentDiscount = dto.isStudentDiscount;
+      }
+      if (!person.accessCode) {
+        person.accessCode = await generateUniqueFiveDigitCode(this.personRepository);
+      }
+      person = await this.personRepository.save(person);
     }
 
     return person;
   }
 
-  // Webhook para sincronizar transacciones aprobadas/rechazadas desde Wompi
   async handleWompiWebhook(eventData: any) {
     if (eventData?.event !== 'transaction.updated') return { received: true };
 
@@ -260,20 +283,23 @@ export class UserMembershipsService {
     if (!reference?.startsWith('ATLETA-GYM-') || !status) return { received: true };
 
     const membershipId = reference.replace('ATLETA-GYM-', '');
-    const userMembership = await this.userMembershipRepository.findOne({ where: { id: membershipId } });
+    const userMembership = await this.userMembershipRepository.findOne({
+      where: { id: membershipId },
+      relations: { membershipPlan: true },
+    });
     if (!userMembership) return { received: true };
 
-    // Idempotencia: una membresía ya pagada no se reprocesa
     if (userMembership.paymentStatus === PaymentStatus.PAID) return { received: true };
 
     if (status === 'APPROVED') {
-      // Validar monto y moneda contra lo cobrado (MySQL es la fuente de verdad)
       const expectedCents = Math.round(parseFloat(String(userMembership.amountPaid)) * 100);
       if (transaction.amount_in_cents !== expectedCents || transaction.currency !== 'COP') {
-        this.logger.error(`Monto/moneda no coinciden para ${reference}: ${transaction.amount_in_cents} ${transaction.currency}`);
+        this.logger.error(
+          `Monto/moneda no coinciden para ${reference}: ${transaction.amount_in_cents} ${transaction.currency}`,
+        );
         return { received: true };
       }
-      // La vigencia empieza al aprobarse el pago
+
       const startDate = new Date();
       const endDate = new Date();
       endDate.setDate(startDate.getDate() + (userMembership.membershipPlan?.durationDays ?? 0));
@@ -290,7 +316,6 @@ export class UserMembershipsService {
     return { received: true };
   }
 
-  // Verifica el checksum de un evento de Wompi: valores de signature.properties + timestamp + events secret
   verifyWompiEventSignature(eventData: any): boolean {
     const secret = process.env.WOMPI_EVENTS_SECRET;
     if (!secret) {
@@ -314,34 +339,88 @@ export class UserMembershipsService {
     return expected.length === received.length && crypto.timingSafeEqual(expected, received);
   }
 
-  // Respaldo del webhook: consulta la transacción directamente a Wompi y aplica el resultado
   async confirmTransaction(transactionId: string, authUserId: string) {
     const base = (process.env.WOMPI_PUBLIC_KEY ?? '').startsWith('pub_test_')
       ? 'https://sandbox.wompi.co/v1'
       : 'https://production.wompi.co/v1';
+
     const res = await fetch(`${base}/transactions/${encodeURIComponent(transactionId)}`);
     if (!res.ok) throw new NotFoundException('Transacción no encontrada en Wompi');
+
     const transaction = (await res.json())?.data;
     const reference: string | undefined = transaction?.reference;
     if (!reference) throw new NotFoundException('Transacción sin referencia');
 
-    // Solo el dueño de la membresía puede confirmar
     await this.getStatusByReference(reference, authUserId);
-
     await this.handleWompiWebhook({ event: 'transaction.updated', data: { transaction } });
     return this.getStatusByReference(reference, authUserId);
   }
 
-  // Estado de una referencia, solo para el dueño de la membresía
   async getStatusByReference(reference: string, authUserId: string) {
     if (!reference.startsWith('ATLETA-GYM-')) throw new NotFoundException('Referencia no válida');
+
     const membership = await this.userMembershipRepository.findOne({
       where: { id: reference.replace('ATLETA-GYM-', '') },
+      relations: { person: true },
     });
     if (!membership) throw new NotFoundException('Transacción no encontrada');
+
     if (String(membership.person?.user_id) !== String(authUserId)) {
       throw new ForbiddenException('No tienes acceso a esta transacción');
     }
-    return { reference, paymentStatus: membership.paymentStatus, endDate: membership.endDate };
+
+    return {
+      reference,
+      paymentStatus: membership.paymentStatus,
+      endDate: membership.endDate,
+    };
+  }
+
+  async findAllForAdmin(
+    filter?: 'all' | 'active' | 'expiring' | 'expired' | 'exhausted' | 'pending',
+    search?: string,
+  ) {
+    const memberships = await this.userMembershipRepository.find({
+      relations: { person: true, membershipPlan: true },
+      order: { createdAt: 'DESC' },
+    });
+
+    const now = new Date();
+    const term = (search ?? '').trim().toLowerCase();
+
+    return memberships
+      .map((m) => ({
+        ...m,
+        evaluation: evaluateMembership(m, now),
+      }))
+      .filter((item) => {
+        if (term) {
+          const fullName =
+            `${item.person?.firstName ?? ''} ${item.person?.firstLastName ?? ''}`.toLowerCase();
+          const doc = (item.person?.documentNumber ?? '').toLowerCase();
+          const planName = (item.membershipPlan?.name ?? '').toLowerCase();
+          if (!fullName.includes(term) && !doc.includes(term) && !planName.includes(term)) {
+            return false;
+          }
+        }
+
+        switch (filter) {
+          case 'active':
+            return (
+              item.evaluation.effectiveStatus === 'ACTIVE' ||
+              item.evaluation.effectiveStatus === 'EXPIRING_SOON'
+            );
+          case 'expiring':
+            return item.evaluation.effectiveStatus === 'EXPIRING_SOON';
+          case 'expired':
+            return item.evaluation.effectiveStatus === 'EXPIRED';
+          case 'exhausted':
+            return item.evaluation.effectiveStatus === 'EXHAUSTED';
+          case 'pending':
+            return item.evaluation.effectiveStatus === 'PENDING_PAYMENT';
+          default:
+            return true;
+        }
+      });
   }
 }
