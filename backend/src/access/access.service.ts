@@ -3,12 +3,10 @@ import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { PersonEntity } from '../people/entities/person.entity.js';
 import { UserMembershipEntity, PaymentStatus } from '../user-memberships/entities/user-membership.entity.js';
-import { PlanType } from '../membership-plans/entities/membership-plan.entity.js';
 import { AccessDecision, AccessLogEntity, AccessMethod } from './entities/access-log.entity.js';
 import { evaluateMembership } from '../user-memberships/membership-status.helper.js';
 import { PeopleService } from '../people/people.service.js';
-
-const SESSION_COOLDOWN_MS = 60_000;
+import { getBogotaDayKey } from '../common/date/bogota-day.helper.js';
 
 @Injectable()
 export class AccessService {
@@ -45,6 +43,8 @@ export class AccessService {
         accessGranted: false,
         decision: 'DENIED' as AccessDecision,
         reason: log.reason,
+        dayDeducted: false,
+        alreadyDeductedToday: false,
         sessionDeducted: false,
         documentNumber,
         person: null,
@@ -52,16 +52,22 @@ export class AccessService {
       };
     }
 
-    const latestPaid = await this.membershipRepository.findOne({
+    const paidMemberships = await this.membershipRepository.find({
       where: {
         person: { id: person.id },
         paymentStatus: PaymentStatus.PAID,
       },
       relations: { membershipPlan: true },
-      order: { endDate: 'DESC', createdAt: 'DESC' },
+      order: { endDate: 'ASC', createdAt: 'ASC' },
     });
 
-    if (!latestPaid) {
+    // Elegimos la membresía usable que vence primero para no desperdiciar días.
+    const selectedMembership =
+      paidMemberships.find((membership) => evaluateMembership(membership).isUsableForAccess) ??
+      paidMemberships[0] ??
+      null;
+
+    if (!selectedMembership) {
       const log = await this.saveLog({
         documentNumber: identifierForLog,
         personId: person.id,
@@ -74,6 +80,8 @@ export class AccessService {
         accessGranted: false,
         decision: 'DENIED' as AccessDecision,
         reason: log.reason,
+        dayDeducted: false,
+        alreadyDeductedToday: false,
         sessionDeducted: false,
         documentNumber: identifierForLog,
         person: {
@@ -87,13 +95,13 @@ export class AccessService {
       };
     }
 
-    const evaluation = evaluateMembership(latestPaid);
+    const evaluation = evaluateMembership(selectedMembership);
 
     if (!evaluation.isUsableForAccess) {
       const log = await this.saveLog({
         documentNumber: identifierForLog,
         personId: person.id,
-        membershipId: latestPaid.id,
+        membershipId: selectedMembership.id,
         accessGranted: false,
         decision: 'DENIED',
         reason: evaluation.reason,
@@ -103,6 +111,8 @@ export class AccessService {
         accessGranted: false,
         decision: 'DENIED' as AccessDecision,
         reason: log.reason,
+        dayDeducted: false,
+        alreadyDeductedToday: evaluation.dayConsumedToday,
         sessionDeducted: false,
         documentNumber: identifierForLog,
         person: {
@@ -113,56 +123,66 @@ export class AccessService {
           isStudentDiscount: person.isStudentDiscount,
         },
         membership: {
-          id: latestPaid.id,
-          planName: latestPaid.membershipPlan?.name,
-          endDate: latestPaid.endDate,
+          id: selectedMembership.id,
+          planName: selectedMembership.membershipPlan?.name,
+          planType: selectedMembership.membershipPlan?.planType,
+          endDate: selectedMembership.endDate,
           daysRemaining: evaluation.daysRemaining,
+          calendarDaysRemaining: evaluation.calendarDaysRemaining,
           sessionsRemaining: evaluation.sessionsRemaining,
           effectiveStatus: evaluation.effectiveStatus,
         },
       };
     }
 
-    let updatedSessions = evaluation.sessionsRemaining;
-    let sessionDeducted = false;
+    const todayKey = getBogotaDayKey();
+    let dayDeducted = false;
+    let updatedMembership = selectedMembership;
 
-    if (latestPaid.membershipPlan?.planType === PlanType.SESSION) {
-      const lastAllowedLog = await this.accessLogRepository.findOne({
-        where: { personId: person.id, accessGranted: true },
-        order: { createdAt: 'DESC' },
+    await this.dataSource.transaction(async (manager) => {
+      const fresh = await manager.findOne(UserMembershipEntity, {
+        where: { id: selectedMembership.id },
+        loadEagerRelations: false,
+        lock: { mode: 'pessimistic_write' },
       });
 
-      const withinCooldown =
-        lastAllowedLog &&
-        Date.now() - new Date(lastAllowedLog.createdAt).getTime() < SESSION_COOLDOWN_MS;
-
-      if (!withinCooldown) {
-        await this.dataSource.transaction(async (manager) => {
-          const fresh = await manager.findOne(UserMembershipEntity, {
-            where: { id: latestPaid.id },
-            relations: { membershipPlan: true },
-          });
-          if (fresh && (fresh.sessionsRemaining ?? 0) > 0) {
-            fresh.sessionsRemaining = (fresh.sessionsRemaining ?? 0) - 1;
-            updatedSessions = fresh.sessionsRemaining;
-            sessionDeducted = true;
-            await manager.save(fresh);
-          }
-        });
+      if (!fresh) {
+        return;
       }
-    }
+
+      // El plan no cambia durante la transacción; lo reutilizamos para evaluar.
+      fresh.membershipPlan = selectedMembership.membershipPlan;
+
+      const freshEvaluation = evaluateMembership(fresh);
+      if (!freshEvaluation.isUsableForAccess) {
+        updatedMembership = fresh;
+        return;
+      }
+
+      if (fresh.lastAccessDay !== todayKey) {
+        fresh.lastAccessDay = todayKey;
+        await manager.save(fresh);
+        dayDeducted = true;
+      }
+
+      updatedMembership = fresh;
+    });
+
+    const finalEvaluation = evaluateMembership(updatedMembership);
+    const daysRemaining = finalEvaluation.daysRemaining;
+    const remainingLabel = `${daysRemaining} ${daysRemaining === 1 ? 'día' : 'días'}`;
+    const deductionNote = dayDeducted
+      ? `1 día descontado; quedan ${remainingLabel}.`
+      : `El día de hoy ya estaba descontado; quedan ${remainingLabel}.`;
+    const reason = `${finalEvaluation.reason} ${deductionNote}`;
 
     const decision: AccessDecision =
-      evaluation.effectiveStatus === 'EXPIRING_SOON' ? 'WARNING_EXPIRING' : 'ALLOWED';
-
-    const reason = sessionDeducted
-      ? `${evaluation.reason} (1 sesión descontada; quedan ${updatedSessions}).`
-      : evaluation.reason;
+      finalEvaluation.effectiveStatus === 'EXPIRING_SOON' ? 'WARNING_EXPIRING' : 'ALLOWED';
 
     await this.saveLog({
       documentNumber: identifierForLog,
       personId: person.id,
-      membershipId: latestPaid.id,
+      membershipId: selectedMembership.id,
       accessGranted: true,
       decision,
       reason,
@@ -173,7 +193,9 @@ export class AccessService {
       accessGranted: true,
       decision,
       reason,
-      sessionDeducted,
+      dayDeducted,
+      alreadyDeductedToday: finalEvaluation.dayConsumedToday && !dayDeducted,
+      sessionDeducted: false,
       documentNumber: identifierForLog,
       person: {
         id: person.id,
@@ -183,12 +205,14 @@ export class AccessService {
         isStudentDiscount: person.isStudentDiscount,
       },
       membership: {
-        id: latestPaid.id,
-        planName: latestPaid.membershipPlan?.name,
-        endDate: latestPaid.endDate,
-        daysRemaining: evaluation.daysRemaining,
-        sessionsRemaining: updatedSessions,
-        effectiveStatus: evaluation.effectiveStatus,
+        id: selectedMembership.id,
+        planName: selectedMembership.membershipPlan?.name,
+        planType: selectedMembership.membershipPlan?.planType,
+        endDate: selectedMembership.endDate,
+        daysRemaining: finalEvaluation.daysRemaining,
+        calendarDaysRemaining: finalEvaluation.calendarDaysRemaining,
+        sessionsRemaining: finalEvaluation.sessionsRemaining,
+        effectiveStatus: finalEvaluation.effectiveStatus,
       },
     };
   }

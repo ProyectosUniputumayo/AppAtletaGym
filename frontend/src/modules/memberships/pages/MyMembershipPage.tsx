@@ -1067,8 +1067,14 @@ export function MyMembershipPage() {
 
   // ---------------- Render para Socio normal ----------------
   const active = (historyQuery.data ?? [])
-    .filter((m) => m.paymentStatus === 'paid' && new Date(m.endDate).getTime() > Date.now())
-    .sort((a, b) => new Date(b.endDate).getTime() - new Date(a.endDate).getTime())[0];
+    .filter(
+      (m) =>
+        m.paymentStatus === 'paid' &&
+        (typeof m.evaluation?.isUsableForAccess === 'boolean'
+          ? m.evaluation.isUsableForAccess
+          : new Date(m.endDate).getTime() > Date.now()),
+    )
+    .sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime())[0];
   const activePlanPrice = Number(active?.membershipPlan?.price ?? 0);
 
   const historyColumns: TableColumn<Membership>[] = [

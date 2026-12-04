@@ -23,7 +23,10 @@ export default defineConfig({
       '/me': 'http://localhost:3000',
       '/user-memberships': 'http://localhost:3000',
       '/membership-plans': 'http://localhost:3000',
-      '/access': 'http://localhost:3000',
+      // Ojo: '/access' (sin barra) también capturaba la ruta de la página
+      // /access y la reenviaba al backend (404). Con '/access/' solo se
+      // proxean los endpoints de la API (/access/logs, /access/verify-document).
+      '/access/': 'http://localhost:3000',
     },
   },
   test: {

@@ -45,6 +45,10 @@ const apiBackend: BackendModule = {
   },
 };
 
+i18n.on('languageChanged', (lng) => {
+  document.documentElement.lang = lng || 'es';
+});
+
 void i18n
   .use(apiBackend)
   .use(LanguageDetector)
@@ -66,6 +70,11 @@ void i18n
     interpolation: { escapeValue: false },
     returnNull: false,
     react: { useSuspense: true },
+  })
+  .then(() => {
+    // El <html lang> debe coincidir con el idioma real para que el navegador
+    // no ofrezca traducir la app (lo que rompe el DOM de React).
+    document.documentElement.lang = i18n.language || 'es';
   });
 
 /** Cambia el idioma y lo persiste (para el header <html lang>). */

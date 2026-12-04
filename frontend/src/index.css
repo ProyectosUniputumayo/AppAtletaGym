@@ -60,3 +60,29 @@
     scrollbar-width: thin;
   }
 }
+
+/* Tarjeta de acceso imprimible: oculta la app y muestra solo .print-only. */
+.print-only {
+  display: none;
+}
+
+@media print {
+  @page {
+    margin: 12mm;
+  }
+
+  body > *:not(.print-only) {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+    background: #fff !important;
+    color: #000 !important;
+  }
+
+  .print-only img {
+    max-width: 100%;
+    height: auto;
+  }
+}

@@ -19,6 +19,15 @@ export interface Membership {
   sessionsRemaining?: number | null;
   paymentStatus: string;
   amountPaid: number;
+  evaluation?: {
+    effectiveStatus?: string;
+    isUsableForAccess?: boolean;
+    daysRemaining?: number;
+    calendarDaysRemaining?: number;
+    dayConsumedToday?: boolean;
+    sessionsRemaining?: number | null;
+    reason?: string;
+  };
 }
 
 interface MembershipHeroProps {
@@ -48,11 +57,19 @@ export function MembershipHero({ membership }: MembershipHeroProps) {
   const now = Date.now();
   const total = Math.max(1, end - start);
   const remaining = Math.max(0, end - now);
-  const daysRemaining = Math.ceil(remaining / (1000 * 60 * 60 * 24));
-  const totalDays = Math.ceil(total / (1000 * 60 * 60 * 24));
-  const percent = Math.max(0, Math.min(100, (remaining / total) * 100));
+  const dayMs = 1000 * 60 * 60 * 24;
+  // El backend ya descuenta el día de hoy si el atleta escaneó; preferimos ese
+  // valor para que la vista coincida con la tarjeta impresa y con recepción.
+  const backendDays = membership.evaluation?.daysRemaining;
+  const daysRemaining =
+    typeof backendDays === 'number' ? Math.max(0, backendDays) : Math.ceil(remaining / dayMs);
+  const totalDays = Math.max(1, Math.ceil(total / dayMs));
+  const percent = Math.max(0, Math.min(100, (daysRemaining / totalDays) * 100));
   const nearExpiry = daysRemaining <= 7 && daysRemaining >= 0;
-  const expired = remaining <= 0;
+  const expired =
+    typeof membership.evaluation?.isUsableForAccess === 'boolean'
+      ? !membership.evaluation.isUsableForAccess
+      : remaining <= 0;
 
   return (
     <Card className="overflow-hidden">

@@ -167,16 +167,26 @@ export class UserMembershipsService {
     const person = await this.personRepository.findOne({ where: { user_id: user.id } });
     if (!person) throw new NotFoundException('Perfil de persona no encontrado');
 
-    const membership = await this.userMembershipRepository.findOne({
+    const memberships = await this.userMembershipRepository.find({
       where: { person: { id: person.id } },
       relations: { membershipPlan: true },
       order: { createdAt: 'DESC' },
     });
 
-    if (!membership) throw new NotFoundException('No tienes membresías registradas');
+    if (!memberships.length) throw new NotFoundException('No tienes membresías registradas');
+
+    const now = new Date();
+    // Preferimos la membresía pagada usable que vence primero (la misma que
+    // usaría recepción); si no hay, devolvemos la última registrada.
+    const usableMemberships = memberships
+      .filter((item) => evaluateMembership(item, now).isUsableForAccess)
+      .sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
+
+    const membership = usableMemberships[0] ?? memberships[0];
+
     return {
       ...membership,
-      evaluation: evaluateMembership(membership),
+      evaluation: evaluateMembership(membership, now),
     };
   }
 
@@ -187,11 +197,17 @@ export class UserMembershipsService {
     const person = await this.personRepository.findOne({ where: { user_id: user.id } });
     if (!person) throw new NotFoundException('Perfil de persona no encontrado');
 
-    return await this.userMembershipRepository.find({
+    const memberships = await this.userMembershipRepository.find({
       where: { person: { id: person.id } },
       relations: { membershipPlan: true },
       order: { createdAt: 'DESC' },
     });
+
+    const now = new Date();
+    return memberships.map((membership) => ({
+      ...membership,
+      evaluation: evaluateMembership(membership, now),
+    }));
   }
 
   private async findOrCreatePersonForClient(dto: CreateUserMembershipDto): Promise<PersonEntity> {

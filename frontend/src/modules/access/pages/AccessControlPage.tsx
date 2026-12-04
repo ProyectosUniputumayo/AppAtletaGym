@@ -49,11 +49,16 @@ interface VerifyAccessResponse {
   membership?: {
     id: string;
     planName?: string;
+    planType?: string;
     membershipPlan?: { name?: string };
     endDate?: string;
     sessionsRemaining?: number | null;
     daysRemaining?: number;
+    calendarDaysRemaining?: number;
+    effectiveStatus?: string;
   };
+  dayDeducted?: boolean;
+  alreadyDeductedToday?: boolean;
   cooldown?: boolean;
 }
 
@@ -137,7 +142,9 @@ export function AccessControlPage() {
 
   const logsQuery = useQuery({
     queryKey: ['access-logs'],
-    queryFn: async () => (await api.get<AccessLogRow[]>('/access')).data,
+    // El endpoint real es /access/logs; /access no existe en el backend y
+    // devolvía 404, por lo que el historial nunca se mostraba.
+    queryFn: async () => (await api.get<AccessLogRow[]>('/access/logs')).data,
     enabled: isStaff,
     retry: 0,
   });
@@ -148,7 +155,10 @@ export function AccessControlPage() {
         documentNumber: cleanValue,
         code: cleanValue,
       };
-      return (await api.post<VerifyAccessResponse>('/access/verify-document', payload)).data;
+      return (await api.post<VerifyAccessResponse>('/access/verify-document', payload, {
+        // Evita que una petición colgada bloquee el escáner indefinidamente.
+        timeout: 15_000,
+      })).data;
     },
     onSuccess: (res) => {
       const granted =
@@ -209,37 +219,59 @@ export function AccessControlPage() {
   const isMutatingRef = useRef(false);
   isMutatingRef.current = verifyMutation.isPending;
 
-  const triggerVerify = useCallback(
-    (rawValue: string) => {
-      const clean = normalizeScannedInput(rawValue);
-      if (!clean || isMutatingRef.current) return;
-      verifyMutation.mutate(clean);
-    },
-    [verifyMutation],
-  );
+  // Mantener la mutación en un ref hace que `triggerVerify` sea estable: el
+  // intervalo de escaneo no se queda con una versión antigua de la mutación.
+  const verifyMutationRef = useRef(verifyMutation);
+  verifyMutationRef.current = verifyMutation;
+
+  const triggerVerify = useCallback((rawValue: string) => {
+    const clean = normalizeScannedInput(rawValue);
+    if (!clean || isMutatingRef.current) return;
+    verifyMutationRef.current.mutate(clean);
+  }, []);
+
+  // `wantsCameraRef` guarda la intención del usuario: el escáner debe seguir
+  // encendido aunque el stream se caiga (pantalla bloqueada, otra app usó la
+  // cámara, el navegador la revocó…). Así podemos reconectarlo automáticamente.
+  const wantsCameraRef = useRef(false);
+  const startingCameraRef = useRef(false);
+  const startCameraRef = useRef<() => Promise<void>>(async () => {});
+  const lastTrackCheckRef = useRef(0);
 
   const stopCamera = useCallback(() => {
+    wantsCameraRef.current = false;
+
     if (scanIntervalRef.current !== null) {
       window.clearInterval(scanIntervalRef.current);
       scanIntervalRef.current = null;
     }
+
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
+        track.onended = null;
         track.stop();
       }
       streamRef.current = null;
     }
+
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+
     setCameraActive(false);
   }, []);
 
   const startCamera = useCallback(async () => {
+    if (startingCameraRef.current) return;
+
+    startingCameraRef.current = true;
+    wantsCameraRef.current = true;
     setCameraError(null);
     setLastDetectedRaw(null);
 
     if (!navigator.mediaDevices?.getUserMedia) {
+      startingCameraRef.current = false;
+      wantsCameraRef.current = false;
       setCameraError(
         t('access.cameraNotSupported', {
           defaultValue: 'Este navegador o contexto no permite acceder a la cámara.',
@@ -248,7 +280,36 @@ export function AccessControlPage() {
       return;
     }
 
-    stopCamera();
+    // Reinicia el stream anterior sin perder la intención de mantener la cámara.
+    if (scanIntervalRef.current !== null) {
+      window.clearInterval(scanIntervalRef.current);
+      scanIntervalRef.current = null;
+    }
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.onended = null;
+        track.stop();
+      }
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+
+    // Si la cámara se desconecta, intentamos reconectarla automáticamente.
+    const recoverCamera = () => {
+      if (!wantsCameraRef.current) return;
+      setCameraActive(false);
+      setCameraError(
+        t('access.cameraLost', {
+          defaultValue: 'La cámara se desconectó. Reintentando conectar…',
+        }),
+      );
+      window.setTimeout(() => {
+        if (wantsCameraRef.current) void startCameraRef.current();
+      }, 1200);
+    };
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -260,7 +321,17 @@ export function AccessControlPage() {
         },
       });
 
+      // El usuario pudo detener el escáner mientras se abría la cámara.
+      if (!wantsCameraRef.current) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+
       streamRef.current = stream;
+
+      for (const track of stream.getTracks()) {
+        track.onended = recoverCamera;
+      }
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
@@ -268,41 +339,57 @@ export function AccessControlPage() {
       }
 
       setCameraActive(true);
+      setCameraError(null);
 
       scanIntervalRef.current = window.setInterval(() => {
         const video = videoRef.current;
         const canvas = canvasRef.current;
-        if (!video || !canvas || video.readyState < 2 || isMutatingRef.current) return;
+        if (!video || !canvas) return;
 
+        // Watchdog: algunos navegadores no disparan `ended` al perder la cámara.
+        const now = Date.now();
+        if (now - lastTrackCheckRef.current > 2000) {
+          lastTrackCheckRef.current = now;
+          const track = streamRef.current?.getVideoTracks()[0];
+          if (!track || track.readyState === 'ended') {
+            recoverCamera();
+            return;
+          }
+        }
+
+        if (video.readyState < 2 || isMutatingRef.current) return;
+
+        // Se limita el ancho de análisis para no saturar equipos modestos.
         const width = video.videoWidth || 640;
         const height = video.videoHeight || 480;
-        canvas.width = width;
-        canvas.height = height;
+        const scale = Math.min(1, 960 / width);
+        canvas.width = Math.round(width * scale);
+        canvas.height = Math.round(height * scale);
 
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) return;
 
-        ctx.drawImage(video, 0, 0, width, height);
-        const imageData = ctx.getImageData(0, 0, width, height);
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
 
-        const code = jsQR(imageData.data, width, height, {
+        const code = jsQR(imageData.data, canvas.width, canvas.height, {
           inversionAttempts: 'attemptBoth',
         });
 
         const rawValue = code?.data?.trim();
         if (!rawValue) return;
 
-        const now = Date.now();
+        const detectedAt = Date.now();
         const isSameRecent =
           lastDetectedRef.current.value === rawValue &&
-          now - lastDetectedRef.current.at < 3000;
+          detectedAt - lastDetectedRef.current.at < 3000;
 
         if (isSameRecent) return;
 
-        lastDetectedRef.current = { value: rawValue, at: now };
+        lastDetectedRef.current = { value: rawValue, at: detectedAt };
         setLastDetectedRaw(rawValue);
         triggerVerify(rawValue);
-      }, 250);
+      }, 350);
     } catch (err) {
       const msg =
         err instanceof Error && err.message
@@ -312,14 +399,50 @@ export function AccessControlPage() {
             });
       setCameraError(msg);
       setCameraActive(false);
+      wantsCameraRef.current = false;
+
+      if (streamRef.current) {
+        for (const track of streamRef.current.getTracks()) {
+          track.onended = null;
+          track.stop();
+        }
+        streamRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+    } finally {
+      startingCameraRef.current = false;
     }
-  }, [stopCamera, t, triggerVerify]);
+  }, [t, triggerVerify]);
+
+  startCameraRef.current = startCamera;
 
   useEffect(() => {
     return () => {
       stopCamera();
     };
   }, [stopCamera]);
+
+  // Al volver a la pestaña, si el escáner seguía encendido, recuperamos el stream.
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible' || !wantsCameraRef.current) return;
+
+      const track = streamRef.current?.getVideoTracks()[0];
+      if (!track || track.readyState === 'ended') {
+        void startCameraRef.current();
+        return;
+      }
+
+      if (videoRef.current?.paused) {
+        void videoRef.current.play().catch(() => void startCameraRef.current());
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, []);
 
   if (!isStaff) {
     return (
@@ -471,12 +594,21 @@ export function AccessControlPage() {
               </div>
 
               {cameraError && (
-                <p
+                <div
                   role="alert"
-                  className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                  className="space-y-1 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
                 >
-                  {cameraError}
-                </p>
+                  <p>{cameraError}</p>
+                  {!cameraActive && (
+                    <button
+                      type="button"
+                      onClick={() => void startCamera()}
+                      className="font-semibold underline underline-offset-2"
+                    >
+                      {t('ui.retry', { defaultValue: 'Reintentar' })}
+                    </button>
+                  )}
+                </div>
               )}
 
               <form onSubmit={handleSubmit} className="space-y-4">
@@ -585,9 +717,16 @@ export function AccessControlPage() {
                             ? t('access.badgeGranted', { defaultValue: 'PASA' })
                             : t('access.badgeDenied', { defaultValue: 'NO PASA' })}
                         </Badge>
-                        {lastResult.data?.cooldown && (
-                          <Badge variant="amber">
-                            {t('access.cooldownBadge', { defaultValue: 'Reingreso en cooldown' })}
+                        {lastResult.data?.dayDeducted && (
+                          <Badge variant="green">
+                            {t('access.dayDeductedBadge', { defaultValue: 'Día descontado' })}
+                          </Badge>
+                        )}
+                        {lastResult.data?.alreadyDeductedToday && (
+                          <Badge variant="gray">
+                            {t('access.dayAlreadyDeductedBadge', {
+                              defaultValue: 'Día ya descontado hoy',
+                            })}
                           </Badge>
                         )}
                         <span className="inline-flex items-center gap-1 text-xs text-gray-500 dark:text-gray-400">
@@ -635,6 +774,16 @@ export function AccessControlPage() {
                           </dd>
                         </div>
                       )}
+                      {lastResult.data?.membership?.daysRemaining != null && (
+                        <div>
+                          <dt className="text-xs text-gray-500 dark:text-gray-400">
+                            {t('access.daysRemaining', { defaultValue: 'Días restantes' })}
+                          </dt>
+                          <dd className="font-semibold text-gray-900 dark:text-gray-100">
+                            {lastResult.data.membership.daysRemaining}
+                          </dd>
+                        </div>
+                      )}
                       {lastResult.data?.membership?.endDate && (
                         <div>
                           <dt className="text-xs text-gray-500 dark:text-gray-400">
@@ -650,7 +799,7 @@ export function AccessControlPage() {
                       {lastResult.data?.membership?.sessionsRemaining != null && (
                         <div>
                           <dt className="text-xs text-gray-500 dark:text-gray-400">
-                            {t('hero.sessionsLeft')}
+                            {t('access.planSessions', { defaultValue: 'Sesiones del plan' })}
                           </dt>
                           <dd className="font-semibold text-gray-900 dark:text-gray-100">
                             {lastResult.data.membership.sessionsRemaining}
@@ -665,29 +814,38 @@ export function AccessControlPage() {
           </Card>
         </div>
 
-        {/* Historial reciente de accesos si el endpoint GET /access existe */}
-        {!logsQuery.isError && (
-          <Card>
-            <CardHeader>
-              <CardTitle icon={History} tone="gray">
-                {t('access.logsTitle', { defaultValue: 'Historial reciente de accesos' })}
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <Table<AccessLogRow>
-                columns={logColumns}
-                rows={logsQuery.data ?? []}
-                rowKey={(r) => r.id}
-                loading={logsQuery.isLoading}
-                emptyIcon={History}
-                emptyTitle={t('access.noLogs', { defaultValue: 'Aún no hay registros de acceso' })}
-                emptyDescription={t('access.noLogsDesc', {
-                  defaultValue: 'Los ingresos validados aparecerán aquí.',
-                })}
-              />
-            </CardContent>
-          </Card>
-        )}
+        {/* Historial reciente de accesos */}
+        <Card>
+          <CardHeader>
+            <CardTitle icon={History} tone="gray">
+              {t('access.logsTitle', { defaultValue: 'Historial reciente de accesos' })}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Table<AccessLogRow>
+              columns={logColumns}
+              rows={Array.isArray(logsQuery.data) ? logsQuery.data : []}
+              rowKey={(r) => r.id}
+              loading={logsQuery.isLoading}
+              error={
+                logsQuery.isError
+                  ? getApiErrorMessage(
+                      logsQuery.error,
+                      t('access.logsError', {
+                        defaultValue: 'No se pudieron cargar los accesos recientes.',
+                      }),
+                    )
+                  : null
+              }
+              onRetry={() => void logsQuery.refetch()}
+              emptyIcon={History}
+              emptyTitle={t('access.noLogs', { defaultValue: 'Aún no hay registros de acceso' })}
+              emptyDescription={t('access.noLogsDesc', {
+                defaultValue: 'Los ingresos validados aparecerán aquí.',
+              })}
+            />
+          </CardContent>
+        </Card>
       </div>
     </FadeIn>
   );

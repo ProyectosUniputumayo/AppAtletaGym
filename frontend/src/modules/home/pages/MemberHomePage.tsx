@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
@@ -14,7 +15,6 @@ import {
   QrCode,
   ShieldCheck,
   Sparkles,
-  UserRound,
 } from 'lucide-react';
 import api from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
@@ -57,6 +57,7 @@ interface MemberMembership {
   amountPaid: number | string;
   paymentStatus: string;
   sessionsRemaining?: number | null;
+  lastAccessDay?: string | null;
   membershipPlan?: {
     id?: string;
     name?: string;
@@ -65,6 +66,15 @@ interface MemberMembership {
     sessions?: number | null;
   };
   person?: PersonProfile;
+  evaluation?: {
+    effectiveStatus?: string;
+    isUsableForAccess?: boolean;
+    daysRemaining?: number;
+    calendarDaysRemaining?: number;
+    dayConsumedToday?: boolean;
+    sessionsRemaining?: number | null;
+    reason?: string;
+  };
 }
 
 interface PersonCardResponse {
@@ -182,14 +192,22 @@ export function MemberHomePage() {
       ? Math.max(1, Number(activeMembership.membershipPlan.durationDays))
       : rawTotalDays;
 
-    const daysRemaining = Math.max(0, Math.ceil((endMs - now) / dayMs));
+    // El backend calcula los días por calendario (America/Bogota) y ya descuenta
+    // el día de hoy si el atleta escaneó. Preferimos ese valor para que la
+    // tarjeta impresa coincida con lo que ve recepción.
+    const backendDays = activeMembership.evaluation?.daysRemaining;
+    const daysRemaining =
+      typeof backendDays === 'number'
+        ? Math.max(0, backendDays)
+        : Math.max(0, Math.ceil((endMs - now) / dayMs));
+
     const daysElapsed = Math.max(0, totalDays - daysRemaining);
     const isPaid = String(activeMembership.paymentStatus).toLowerCase() === 'paid';
-    const noSessions =
-      activeMembership.sessionsRemaining != null &&
-      Number(activeMembership.sessionsRemaining) <= 0;
 
-    const isActive = isPaid && endMs > now && !noSessions;
+    const isActive =
+      typeof activeMembership.evaluation?.isUsableForAccess === 'boolean'
+        ? activeMembership.evaluation.isUsableForAccess
+        : isPaid && endMs > now;
     const pctRemaining = isActive
       ? Math.min(100, Math.max(4, Math.round((daysRemaining / totalDays) * 100)))
       : 0;
@@ -614,7 +632,11 @@ export function MemberHomePage() {
                 variant="outline"
                 className="flex-1"
                 leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
-                onClick={() => window.print()}
+                onClick={() => {
+                  void myMembershipQuery.refetch().finally(() => {
+                    window.setTimeout(() => window.print(), 100);
+                  });
+                }}
               >
                 {t('users.printQr', { defaultValue: 'Imprimir' })}
               </Button>
@@ -657,6 +679,63 @@ export function MemberHomePage() {
             </div>
           </div>
         </Modal>
+
+        {/* Tarjeta que se imprime (solo visible en la vista previa de impresión) */}
+        {typeof document !== 'undefined' &&
+          createPortal(
+            <div className="print-only" aria-hidden="true">
+              <div className="mx-auto max-w-md rounded-2xl border-2 border-black p-6 text-center text-black">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.25em]">
+                  Atleta x Gym
+                </p>
+                <h1 className="mt-1 text-xl font-extrabold uppercase tracking-wide">
+                  Pase de Acceso
+                </h1>
+
+                <p className="mt-4 text-lg font-bold">{fullName}</p>
+                <p className="text-sm">CC {personProfile?.documentNumber || '—'}</p>
+                <p className="mt-1 text-sm font-semibold">{streak.planName}</p>
+
+                {qrDataUrl && (
+                  <img
+                    src={qrDataUrl}
+                    alt="Código QR de acceso"
+                    className="mx-auto mt-4 h-56 w-56 object-contain"
+                  />
+                )}
+
+                {accessCode && (
+                  <div className="mt-3">
+                    <p className="text-[10px] uppercase tracking-widest">Código de acceso</p>
+                    <p className="font-mono text-2xl font-extrabold tracking-[0.3em]">
+                      {accessCode}
+                    </p>
+                  </div>
+                )}
+
+                <div className="mt-4 rounded-xl border border-black px-4 py-3">
+                  <p className="text-[10px] uppercase tracking-widest">Días restantes</p>
+                  <p className="text-3xl font-extrabold">{streak.daysRemaining}</p>
+                </div>
+
+                <p className="mt-3 text-sm">
+                  Válido hasta:{' '}
+                  <span className="font-semibold">
+                    {activeMembership?.endDate
+                      ? new Date(activeMembership.endDate).toLocaleDateString(i18n.language)
+                      : '—'}
+                  </span>
+                </p>
+                <p className="mt-1 text-[10px]">
+                  Generado el {new Date().toLocaleDateString(i18n.language)}
+                </p>
+                <p className="mt-3 text-[10px] leading-tight">
+                  Este pase debe verificarse en recepción. El QR es personal e intransferible.
+                </p>
+              </div>
+            </div>,
+            document.body,
+          )}
       </div>
     </FadeIn>
   );
