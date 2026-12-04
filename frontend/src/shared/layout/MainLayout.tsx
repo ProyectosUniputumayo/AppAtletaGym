@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, LogOut, Moon, Sun, Users, CreditCard } from 'lucide-react';
+import { LayoutDashboard, LogOut, Moon, Sun, Users, CreditCard, QrCode } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { LanguageSelector } from '@/shared/layout/LanguageSelector';
@@ -8,28 +8,26 @@ import { cn } from '@/lib/utils';
 
 interface NavItem {
   labelKey: string;
+  defaultLabel?: string;
   to: string;
   end?: boolean;
-  /** Permiso requerido para ver el enlace (se resuelve con los roles del JWT). */
   permission?: string;
   icon: typeof LayoutDashboard;
 }
 
-/**
- * Navegación general de la aplicación: cada entrada es un MÓDULO (una ruta),
- * nunca una pantalla concreta. Los módulos se añaden aquí y sus páginas viven
- * en `src/pages/<modulo>/`.
- */
 const NAV_ITEMS: NavItem[] = [
   { labelKey: 'nav.home', to: '/', end: true, icon: LayoutDashboard },
   { labelKey: 'nav.membership', to: '/my-membership', icon: CreditCard },
+  {
+    labelKey: 'nav.access',
+    defaultLabel: 'Control de Acceso',
+    to: '/access',
+    permission: 'users:*',
+    icon: QrCode,
+  },
   { labelKey: 'nav.users', to: '/users', permission: 'users:*', icon: Users },
 ];
 
-/**
- * Armazón general de la app autenticada: barra superior (marca, módulos,
- * idioma, tema, sesión) + área de contenido con `<Outlet/>`.
- */
 export function MainLayout() {
   const { t } = useTranslation('gym');
   const { user, logout, hasPermission } = useAuth();
@@ -71,7 +69,9 @@ export function MainLayout() {
                 }
               >
                 <item.icon className="h-4 w-4" aria-hidden="true" />
-                {item.to === '/' && !isAdmin ? t('nav.account') : t(item.labelKey)}
+                {item.to === '/' && !isAdmin
+                  ? t('nav.account')
+                  : t(item.labelKey, { defaultValue: item.defaultLabel })}
               </NavLink>
             ))}
           </nav>
@@ -114,8 +114,3 @@ export function MainLayout() {
 }
 
 export default MainLayout;
-
-
-
-
-

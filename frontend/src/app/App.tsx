@@ -6,17 +6,9 @@ import UsersListPage from '../modules/users/pages/UsersListPage'
 import MyMembershipPage from '../modules/memberships/pages/MyMembershipPage'
 import PaymentResultPage from '../modules/memberships/pages/PaymentResultPage'
 import NotFoundPage from '../modules/notfound/pages/NotFoundPage'
+import AccessControlPage from '@/modules/access/pages/AccessControlPage'
 
-/**
- * Árbol de rutas por módulos:
- *   /login            sesión pública
- *   /register         registro público
- *   /                 Inicio (dashboard)
- *   /users            módulo Usuarios
- *   *                 404
- * Las páginas viven en `src/pages/<modulo>/`; el armazón (barra de módulos,
- * sesión, tema e idioma) es el componente general `MainLayout`.
- */
+
 function App() {
   return (
     <BrowserRouter>
@@ -29,6 +21,7 @@ function App() {
               <Route index element={<HomeRoute />} />
               <Route path="users" element={<UsersListPage />} />
               <Route path="my-membership" element={<MyMembershipPage />} />
+              <Route path="access" element={<AccessControlPage />} />
               <Route path="payments/success" element={<PaymentResultPage />} />
               <Route path="*" element={<NotFoundPage />} />
             </Route>
